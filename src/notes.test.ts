@@ -14,3 +14,8 @@ assert.ok(!safeMd("<img src=x onerror=alert(1)>").includes("<img"));
 assert.ok(!safeMd("[x](javascript:alert(1))").includes("href"));
 assert.ok(safeMd("| a | b |\n|---|---|\n| 1 | 2 |").includes("<table>"));
 console.log("safeMd ok");
+
+// esc: the single escaper every module uses for innerHTML / attributes
+import { esc } from "./esc.ts";
+assert.equal(esc(`<img src=x onerror="a('b')">&`), "&#60;img src=x onerror=&#34;a(&#39;b&#39;)&#34;&#62;&#38;");
+assert.equal(esc(42), "42");

@@ -10,6 +10,8 @@ import { safeMd } from "./notes";
 import { lucide } from "./iconpick";
 import { blocks } from "./blocks";
 import { CODE_LANGS, langOf } from "./codefmt";
+import { classHighlighter } from "@lezer/highlight";
+import { codeLanguage, highlightPre } from "./codehl";
 
 const style = HighlightStyle.define([
   { tag: t.heading1, fontSize: "1.6em", fontWeight: "700" },
@@ -176,6 +178,7 @@ class Block extends WidgetType {
   eq(o: Block) { return o.src === this.src && o.at === this.at; }
   toDOM(view: EditorView) {
     const d = Object.assign(document.createElement("div"), { className: "manual cal-md md-block", innerHTML: `<div>${safeMd(this.src)}</div>` });
+    highlightPre(d);
     requestAnimationFrame(() => snapToLines(view, d, d.firstElementChild as HTMLElement));
     d.onmousedown = (e) => (e.preventDefault(), view.focus(), view.dispatch({ selection: { anchor: this.at } }));
     const f = /^(`{3,}|~{3,})[ \t]*([^\s`]*)[^\n]*\n?/.exec(this.src);
@@ -216,6 +219,22 @@ class Block extends WidgetType {
     return bar;
   }
   ignoreEvent(e: Event) { return !!(e.target as Element).closest?.(".md-codebar"); } // its own clicks, not "edit the source"
+}
+/** small copy button after `inline code` */
+class CopyInline extends WidgetType {
+  constructor(readonly text: string) { super(); }
+  eq(o: CopyInline) { return o.text === this.text; }
+  toDOM() {
+    const b = Object.assign(document.createElement("button"), { className: "md-inline-copy", title: "Copy", innerHTML: lucide("copy", "h-3 w-3") });
+    b.onmousedown = (e) => e.preventDefault();
+    b.onclick = async () => {
+      await navigator.clipboard.writeText(this.text);
+      b.innerHTML = lucide("check", "h-3 w-3");
+      setTimeout(() => (b.innerHTML = lucide("copy", "h-3 w-3")), 1200);
+    };
+    return b;
+  }
+  ignoreEvent() { return true; }
 }
 const hide = Decoration.replace({});
 const HIDDEN = new Set(["HeaderMark", "EmphasisMark", "StrikethroughMark", "LinkMark", "URL", "QuoteMark"]);
@@ -263,6 +282,7 @@ function decorate(state: EditorState, focus: boolean, imgSource = false): Decora
       return;
     }
     if (name === "HorizontalRule") return void out.push(Decoration.replace({ widget: new Rule() }).range(n.from, n.to));
+    if (name === "InlineCode") out.push(Decoration.widget({ widget: new CopyInline(doc.sliceString(n.from, n.to).replace(/^`+|`+$/g, "").trim()), side: 1 }).range(n.to));
     if (name === "CodeMark" && n.node.parent?.name === "InlineCode") return void out.push(hide.range(n.from, n.to));
     if (name === "URL" && n.node.parent?.name !== "Link") return; // bare autolinks stay visible
     if (HIDDEN.has(name)) out.push(hide.range(n.from, n.to + (name === "HeaderMark" || name === "QuoteMark" ? +(next === " ") : 0)));
@@ -289,8 +309,10 @@ export function createMdEditor(parent: HTMLElement, opts: { placeholder?: string
       extensions: [
         history(),
         keymap.of([{ key: "Mod-Enter", run: () => (opts.onSubmit(), true) }, ...defaultKeymap, ...historyKeymap]),
-        markdown({ base: markdownLanguage }), // GFM: tasks, strikethrough, tables
+        // GFM: tasks, strikethrough, tables; ``` blocks get their language's colours while their source is edited
+        markdown({ base: markdownLanguage, codeLanguages: codeLanguage, defaultCodeLanguage: codeLanguage("") }),
         syntaxHighlighting(style),
+        syntaxHighlighting(classHighlighter), // .tok-* classes inside code, coloured in styles.css
         live,
         EditorView.focusChangeEffect.of((_, focusing) => setFocus.of(focusing)),
         theme,

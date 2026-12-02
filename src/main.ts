@@ -1,25 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { compile, draftName, FOLLOW_LOST, HEARTBEAT, LOG_MARK, parseManifest, parsePm2, parseMounts, QUEUE_SKIPPED, scripts, SHELL_CMD, TEMPLATE, type Manifest } from "./deploy";
-import { createEditor } from "./editor";
-import { createEasy } from "./easy";
-import { createFlow } from "./flow";
-import { marked } from "marked";
 import { safeMd as calMd, toggleTask } from "./notes";
-import { createMdEditor, setImageResolver } from "./mdedit";
+import { createMdEditor } from "./mdedit";
 import { createSqlEditor } from "./sqledit";
-import manualMd from "./manual.md?raw";
-import { fmtSize, joinPath, listScript, parentOf, parseListing, PREVIEW_BYTES, readScript, MEDIA_MAX, mimeFor, mediaScript, writeScript, sudoWriteScript, newFileScript, mkdirScript, modeFor, uploadScript, extractScript, isArchive, type Entry } from "./files";
+import { fmtSize } from "./files";
 import { arg, connUrl, countSql, createSql, dbsSql, DEFAULTS, deleteSql, fksSql, fromUrl, indexSql, insertSql, isRead, KIND_LABEL, objectsSql, qid, schemaSql, selectSql, statements, structSql, toCsv, toUrl, toXlsx, truncateSql, capRows, dur, tunnelOf, updateSql, viaLocal, withDb, withPw, withSchema, schemasSql, type Col, type ConnForm, type Dialect, type Kind, type NewCol, type Ref, KINDS, kindType, defSql, slug, type ColKind, parseCreate, createOrder, type Sort, type Src, selectFrom, editCols, builderSql, type Qb, type JoinType, FILTER_OPS, type QbFilter } from "./basecurves";
-import { cdLine, CRON_READ, CRON_WRITE, parseCrontab, serializeCrontab, validSched, type CronLine } from "./cron";
 import { parseStats, STATS_SCRIPT, type Cpu, type Stats } from "./stats";
 import { fetch as httpFetch } from "@tauri-apps/plugin-http";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { paginate, renderLines } from "./mdlines";
 import { parseHeaders, pretty, withScheme } from "./post";
 import { lucide, pickIcon } from "./iconpick";
 // Notepad fonts, bundled so they work offline
@@ -33,18 +24,12 @@ import "@fontsource/roboto-mono/400-italic.css";
 import "@fontsource/noto-sans-thai-looped/400.css";
 import "@fontsource/noto-sans-thai-looped/500.css";
 import "@fontsource/noto-sans-thai-looped/700.css";
+import { type MenuItem, contextMenu, ART, appArt, icon, ICONS, esc, hoverArt, $, type Status, spinner, openManual, confirmBox, inputBox, hideMenu, dot, type LogLevel } from "./ui";
+import { wireRunDialog, makeLog, type DeployCtx, deployPage, filesPage, cronPage, type ExecOut } from "./serverpages";
+import { initNotepad, npSaveFailed, NP_FONTS } from "./notepad";
 
-// Notepad page setup, chosen per note when it is created (kept in sqlite: notepad_meta)
-const NP_PAPERS = [["", "Plain"], ["ruled", "Lined + margin"], ["lined", "Lined"], ["dots", "Dots"]];
-const NP_ORIENTS = [["portrait", "Portrait"], ["landscape", "Landscape"]];
-// Notepad fonts (bundled via @fontsource, imported above); Thai falls back to Noto Sans Thai Looped. First = default.
-const NP_FONTS = [
-  ["space", "Space Mono", `"Space Mono", "Noto Sans Thai Looped", monospace`],
-  ["roboto", "Roboto Mono", `"Roboto Mono", "Noto Sans Thai Looped", monospace`],
-  ["noto", "Noto Sans Thai Looped", `"Noto Sans Thai Looped", sans-serif`],
-];
+
 type Conn = { id: number; name: string; host: string; port: number; user: string; key_path: string };
-type Status = "connecting" | "live" | "closed";
 
 const db = await Database.load("sqlite:suncurved.db");
 await db.execute(`CREATE TABLE IF NOT EXISTS connections (
@@ -57,9 +42,6 @@ await db.execute("CREATE TABLE IF NOT EXISTS bc_history (id INTEGER PRIMARY KEY,
 await db.execute("CREATE TABLE IF NOT EXISTS bc_folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
 await db.execute("CREATE TABLE IF NOT EXISTS bc_saved (id INTEGER PRIMARY KEY, folder INTEGER, name TEXT NOT NULL, sql TEXT NOT NULL, at INTEGER NOT NULL)");
 
-const esc = (s: unknown) =>
-  String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 const loadConns = () => db.select<Conn[]>("SELECT * FROM connections ORDER BY name");
 
 async function saveConn(form: HTMLFormElement) {
@@ -140,74 +122,6 @@ function wallpaper(desk: HTMLElement, id: number) {
   return { pick, remove };
 }
 
-// ---------- our own right-click menu ----------
-
-type MenuItem = [label: string, ic: keyof typeof ICONS, run: () => void];
-const hideMenu = () => $("#ctx").classList.add("hidden");
-
-function contextMenu(e: MouseEvent, items: MenuItem[]) {
-  e.preventDefault();
-  const m = $("#ctx");
-  m.innerHTML = items
-    .map(([label, ic], i) => `<button data-mi="${i}" class="flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left hover:bg-amber-500 hover:text-black">${icon(ic)} ${esc(label)}</button>`)
-    .join("");
-  m.querySelectorAll<HTMLElement>("[data-mi]").forEach((b) => (b.onclick = () => (hideMenu(), items[+b.dataset.mi!][2]())));
-  m.classList.remove("hidden");
-  m.style.left = `${Math.min(e.clientX, innerWidth - m.offsetWidth - 4)}px`;
-  m.style.top = `${Math.min(e.clientY, innerHeight - m.offsetHeight - 4)}px`;
-}
-
-// ---------- icons (inline SVG, no emoji) ----------
-
-// 2D line icons, 24x24, drawn with currentColor so they follow text colour and theme.
-const ICONS = {
-  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
-  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
-  lock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
-  pencil: '<path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/>',
-  x: '<path d="M18 6 6 18M6 6l12 12"/>',
-  check: '<path d="M20 6 9 17l-5-5"/>',
-  key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
-  filter: '<path d="M22 3H2l8 9.46V19l4 2v-8.54Z"/>',
-  network: '<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8"/>',
-  list: '<path d="M3 6h.01M3 12h.01M3 18h.01M8 6h13M8 12h13M8 18h13"/>',
-  none: "", // blank slot keeps menu labels aligned
-  refresh: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
-  chevronLeft: '<path d="m15 18-6-6 6-6"/>',
-  chevronRight: '<path d="m9 18 6-6-6-6"/>',
-  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
-  arrowUp: '<path d="m5 12 7-7 7 7M12 19V5"/>',
-  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
-  dots: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
-  corner: '<path d="m15 10 5 5-5 5"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>',
-  arrowDown: '<path d="M12 5v14M19 12l-7 7-7-7"/>',
-  trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
-  file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
-  maximize: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
-  minimize: '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>',
-  logs: '<path d="M3 5h.01M3 12h.01M3 19h.01M8 5h13M8 12h13M8 19h13"/>',
-  terminal: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
-  plus: '<path d="M5 12h14M12 5v14"/>',
-  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
-  book: '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
-  image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>',
-  navBack: '<path d="M15.5 6.2v11.6a1 1 0 0 1-1.6.8L6.8 12.8a1 1 0 0 1 0-1.6l7.1-5.8a1 1 0 0 1 1.6.8z"/>',
-  navHome: '<circle cx="12" cy="12" r="6.8"/>',
-  navApps: '<rect x="5.6" y="5.6" width="12.8" height="12.8" rx="3.2"/>',
-  table: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18M3 15h18M9 9v12"/>',
-  database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
-  plug: '<path d="M12 22v-5M9 8V2M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
-  play: '<path d="m6 3 14 9-14 9z"/>',
-  playAll: '<path d="m4 4 9 8-9 8z"/><path d="m13 4 9 8-9 8z"/>',
-  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/>',
-  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
-  code: '<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>',
-  grid: '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
-  unplug: '<path d="m19 5 3-3M2 22l3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="m18 12-6-6 2.3-2.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4Z"/>',
-  rocket: '<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
-};
-const icon = (name: keyof typeof ICONS, cls = "h-4 w-4") =>
-  `<svg class="${cls} shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
 /** Desktop-style app icon for the machine home grid; `data-<key>` is the click hook. */
 const appTile = (key: string, art: keyof typeof ART, label: string, disabled = false) => `
@@ -216,174 +130,6 @@ const appTile = (key: string, art: keyof typeof ART, label: string, disabled = f
     <span class="text-sm font-medium">${label}</span>
   </button>`;
 
-let artSeq = 0;
-/** Hand-drawn 3D app illustrations, 64x64; `#{id}` is made unique per instance. */
-const ART = {
-  rocket: `
-    <defs>
-      <linearGradient id="{id}b" x1="0" x2="1"><stop offset="0" stop-color="#64748b"/><stop offset=".35" stop-color="#fff"/><stop offset=".7" stop-color="#e2e8f0"/><stop offset="1" stop-color="#475569"/></linearGradient>
-      <linearGradient id="{id}f" x1="0" x2="1"><stop offset="0" stop-color="#fb923c"/><stop offset=".5" stop-color="#ef4444"/><stop offset="1" stop-color="#9f1239"/></linearGradient>
-      <linearGradient id="{id}fl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fef08a"/><stop offset=".45" stop-color="#f97316"/><stop offset="1" stop-color="#dc2626" stop-opacity="0"/></linearGradient>
-      <radialGradient id="{id}g" cx=".35" cy=".3"><stop offset="0" stop-color="#bae6fd"/><stop offset=".6" stop-color="#0ea5e9"/><stop offset="1" stop-color="#1e3a8a"/></radialGradient>
-      <radialGradient id="{id}h"><stop offset="0" stop-color="#fb923c" stop-opacity=".55"/><stop offset="1" stop-color="#fb923c" stop-opacity="0"/></radialGradient>
-    </defs>
-    <circle cx="22" cy="44" r="20" fill="url(#{id}h)"/>
-    <g transform="rotate(45 32 32)">
-      <path d="M26.5 46Q32 66 37.5 46Z" fill="url(#{id}fl)"><animate attributeName="d" values="M26.5 46Q32 66 37.5 46Z;M26.5 46Q32 60 37.5 46Z;M26.5 46Q32 66 37.5 46Z" dur=".5s" repeatCount="indefinite"/></path>
-      <path d="M24 32 15 46l9-2Z" fill="url(#{id}f)"/><path d="M40 32l9 14-9-2Z" fill="url(#{id}f)"/>
-      <path d="M32 5c8 8 10.5 21 8.5 39h-17C21.5 26 24 13 32 5Z" fill="url(#{id}b)"/>
-      <path d="M32 5c3.6 3.6 6 7.6 7.4 12.5H24.6C26 12.6 28.4 8.6 32 5Z" fill="url(#{id}f)"/>
-      <rect x="25.5" y="44" width="13" height="3.5" rx="1.2" fill="#334155"/>
-      <path d="M31 36h2v12h-2Z" fill="url(#{id}f)"/>
-      <circle cx="32" cy="26" r="5.6" fill="#cbd5e1"/><circle cx="32" cy="26" r="4.2" fill="url(#{id}g)"/>
-      <circle cx="30.4" cy="24.4" r="1.3" fill="#fff" opacity=".9"/>
-    </g>`,
-  terminal: `
-    <defs>
-      <linearGradient id="{id}b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#64748b"/><stop offset="1" stop-color="#1e293b"/></linearGradient>
-      <radialGradient id="{id}s" cx=".3" cy=".25" r="1"><stop offset="0" stop-color="#065f46"/><stop offset="1" stop-color="#020617"/></radialGradient>
-      <linearGradient id="{id}st" x1="0" x2="1"><stop offset="0" stop-color="#334155"/><stop offset=".5" stop-color="#94a3b8"/><stop offset="1" stop-color="#334155"/></linearGradient>
-      <filter id="{id}glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    </defs>
-    <path d="M25 46h14l4 9H21Z" fill="url(#{id}st)"/>
-    <ellipse cx="32" cy="56" rx="14" ry="2.6" fill="#1e293b"/>
-    <rect x="5" y="11" width="54" height="39" rx="7" fill="#020617"/>
-    <rect x="5" y="8" width="54" height="39" rx="7" fill="url(#{id}b)"/>
-    <rect x="5.6" y="8.6" width="52.8" height="37.8" rx="6.4" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="1.2"/>
-    <circle cx="11" cy="12.5" r="1.3" fill="#f87171"/><circle cx="15" cy="12.5" r="1.3" fill="#fbbf24"/><circle cx="19" cy="12.5" r="1.3" fill="#34d399"/>
-    <rect x="9" y="16" width="46" height="27" rx="3" fill="url(#{id}s)"/>
-    <g fill="none" stroke="#4ade80" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" filter="url(#{id}glow)">
-      <path d="m15 23 5 4-5 4"/>
-    </g>
-    <rect x="23" y="29.5" width="8" height="2.6" rx=".8" fill="#4ade80" filter="url(#{id}glow)"><animate attributeName="opacity" values="1;1;0;0" keyTimes="0;.5;.5;1" dur="1.1s" repeatCount="indefinite"/></rect>
-    <rect x="15" y="36" width="22" height="1.6" rx=".8" fill="#4ade80" opacity=".35"/>
-    <rect x="15" y="39.5" width="14" height="1.6" rx=".8" fill="#4ade80" opacity=".2"/>
-    <path d="M9 16h18L15 43H9Z" fill="#fff" opacity=".06"/>`,
-  folder: `
-    <defs>
-      <linearGradient id="{id}k" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d4ed8"/><stop offset="1" stop-color="#172554"/></linearGradient>
-      <linearGradient id="{id}fr" x1="0" y1="0" x2=".3" y2="1"><stop offset="0" stop-color="#7dd3fc"/><stop offset=".55" stop-color="#3b82f6"/><stop offset="1" stop-color="#1e40af"/></linearGradient>
-      <linearGradient id="{id}p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient>
-    </defs>
-    <path d="M7 16a3 3 0 0 1 3-3h13l4.5 4.5H54a3 3 0 0 1 3 3V50a3 3 0 0 1-3 3H10a3 3 0 0 1-3-3Z" fill="url(#{id}k)"/>
-    <g transform="rotate(-7 32 30)"><rect x="13" y="17" width="34" height="26" rx="2" fill="#e2e8f0"/></g>
-    <g transform="rotate(5 32 30)">
-      <rect x="16" y="15" width="34" height="26" rx="2" fill="url(#{id}p)"/>
-      <rect x="20" y="20" width="18" height="2" rx="1" fill="#94a3b8"/><rect x="20" y="25" width="24" height="2" rx="1" fill="#cbd5e1"/><rect x="20" y="30" width="14" height="2" rx="1" fill="#cbd5e1"/>
-    </g>
-    <path d="M5 29.5A3 3 0 0 1 8 26.3h48a3 3 0 0 1 3 3.4l-2.6 20.6A3.2 3.2 0 0 1 53.2 53H10.8a3.2 3.2 0 0 1-3.2-2.7Z" fill="url(#{id}fr)"/>
-    <path d="M8 27.6h48" stroke="#fff" stroke-opacity=".6" stroke-width="1.4" stroke-linecap="round"/>
-    <path d="M9 30h46l-1 7c-14 3-30 3-44 0Z" fill="#fff" opacity=".12"/>`,
-  file: `
-    <defs><linearGradient id="{id}p" x1="0" y1="0" x2=".3" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient></defs>
-    <path d="M14 6h24l14 14v36a3 3 0 0 1-3 3H14a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3Z" fill="#334155" opacity=".45" transform="translate(2.5 3)"/>
-    <path d="M14 6h24l14 14v36a3 3 0 0 1-3 3H14a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3Z" fill="url(#{id}p)"/>
-    <path d="M38 6v11a3 3 0 0 0 3 3h11Z" fill="#94a3b8"/>
-    <rect x="17" y="25" width="22" height="3" rx="1.5" fill="#cbd5e1"/><rect x="17" y="31" width="16" height="3" rx="1.5" fill="#cbd5e1"/>
-    <rect x="11" y="40" width="41" height="11" fill="{c}"/><rect x="11" y="40" width="41" height="3" fill="#fff" opacity=".3"/>`,
-  devops: `
-    <defs>
-      <linearGradient id="{id}bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#334155"/><stop offset="1" stop-color="#0f172a"/></linearGradient>
-      <linearGradient id="{id}l" x1="0" x2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset=".5" stop-color="#a78bfa"/><stop offset="1" stop-color="#f59e0b"/></linearGradient>
-      <filter id="{id}glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    </defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#020617"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="url(#{id}bg)"/>
-    <rect x="4.6" y="4.6" width="54.8" height="52.8" rx="13.4" fill="none" stroke="#fff" stroke-opacity=".25" stroke-width="1.2"/>
-    <path d="M32 31c-4-5-7-8-11.5-8a8 8 0 0 0 0 16c4.5 0 7.5-3 11.5-8s7-8 11.5-8a8 8 0 0 1 0 16c-4.5 0-7.5-3-11.5-8Z" fill="none" stroke="#020617" stroke-opacity=".6" stroke-width="7" transform="translate(0 2)"/>
-    <path d="M32 31c-4-5-7-8-11.5-8a8 8 0 0 0 0 16c4.5 0 7.5-3 11.5-8s7-8 11.5-8a8 8 0 0 1 0 16c-4.5 0-7.5-3-11.5-8Z" fill="none" stroke="url(#{id}l)" stroke-width="6" stroke-linecap="round" filter="url(#{id}glow)"/>
-    <path d="M32 31c-4-5-7-8-11.5-8a8 8 0 0 0 0 16c4.5 0 7.5-3 11.5-8s7-8 11.5-8a8 8 0 0 1 0 16c-4.5 0-7.5-3-11.5-8Z" fill="none" stroke="#fff" stroke-opacity=".9" stroke-width="1.6" stroke-dasharray="6 58" pathLength="64"><animate attributeName="stroke-dashoffset" values="0;-64" dur="2.4s" repeatCount="indefinite"/></path>
-    <path d="M8 18a14 14 0 0 1 14-10h20a14 14 0 0 1 14 10Z" fill="#fff" opacity=".07"/>`,
-  settings: `
-    <defs>
-      <linearGradient id="{id}bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#52525b"/><stop offset="1" stop-color="#18181b"/></linearGradient>
-      <linearGradient id="{id}g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f4f4f5"/><stop offset=".5" stop-color="#a1a1aa"/><stop offset="1" stop-color="#52525b"/></linearGradient>
-    </defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#09090b"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="url(#{id}bg)"/>
-    <rect x="4.6" y="4.6" width="54.8" height="52.8" rx="13.4" fill="none" stroke="#fff" stroke-opacity=".25" stroke-width="1.2"/>
-    <g transform="translate(0 2)" opacity=".5"><circle cx="32" cy="31" r="13" fill="none" stroke="#000" stroke-width="7" stroke-dasharray="5.1 5.1"/></g>
-    <g>
-      <animateTransform attributeName="transform" type="rotate" from="0 32 31" to="360 32 31" dur="12s" repeatCount="indefinite"/>
-      <circle cx="32" cy="31" r="15" fill="none" stroke="url(#{id}g)" stroke-width="6" stroke-dasharray="5.9 5.9"/>
-      <circle cx="32" cy="31" r="12.5" fill="url(#{id}g)"/>
-      <circle cx="32" cy="31" r="5" fill="#27272a"/>
-      <circle cx="32" cy="31" r="5" fill="none" stroke="#000" stroke-opacity=".4" stroke-width="1"/>
-    </g>
-    <path d="M8 18a14 14 0 0 1 14-10h20a14 14 0 0 1 14 10Z" fill="#fff" opacity=".07"/>`,
-  clock: `
-    <defs>
-      <linearGradient id="{id}bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e3a8a"/><stop offset="1" stop-color="#0f172a"/></linearGradient>
-      <linearGradient id="{id}g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fde68a"/><stop offset=".5" stop-color="#f59e0b"/><stop offset="1" stop-color="#b45309"/></linearGradient>
-    </defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#020617"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="url(#{id}bg)"/>
-    <rect x="4.6" y="4.6" width="54.8" height="52.8" rx="13.4" fill="none" stroke="#fff" stroke-opacity=".25" stroke-width="1.2"/>
-    <g>
-      <animateTransform attributeName="transform" type="rotate" from="0 32 31" to="360 32 31" dur="10s" repeatCount="indefinite"/>
-      <circle cx="32" cy="31" r="17" fill="none" stroke="url(#{id}g)" stroke-width="6" stroke-dasharray="3.4 3.28"/>
-      <circle cx="32" cy="31" r="14.5" fill="url(#{id}g)"/>
-    </g>
-    <circle cx="32" cy="31" r="10.5" fill="#0f172a"/>
-    <g stroke="#fde68a" stroke-width="2.4" stroke-linecap="round"><path d="M32 31v-7"/><path d="M32 31l5 3"/></g>
-    <circle cx="32" cy="31" r="1.8" fill="#fde68a"/>
-    <path d="M8 18a14 14 0 0 1 14-10h20a14 14 0 0 1 14 10Z" fill="#fff" opacity=".07"/>`,
-  post: `
-    <defs>
-      <linearGradient id="{id}bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fb923c"/><stop offset="1" stop-color="#c2410c"/></linearGradient>
-      <radialGradient id="{id}s" cx=".35" cy=".3"><stop offset="0" stop-color="#fef9c3"/><stop offset=".6" stop-color="#fde047"/><stop offset="1" stop-color="#f59e0b"/></radialGradient>
-    </defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#7c2d12"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="url(#{id}bg)"/>
-    <g stroke="#fef3c7" stroke-width="2.4" stroke-linecap="round" opacity=".85">
-      <animateTransform attributeName="transform" type="rotate" from="0 32 31" to="360 32 31" dur="12s" repeatCount="indefinite"/>
-      <path d="M32 11v5M32 46v5M12 31h5M47 31h5M18 17l3.5 3.5M42.5 41.5 46 45M18 45l3.5-3.5M42.5 20.5 46 17"/>
-    </g>
-    <circle cx="32" cy="31" r="11" fill="url(#{id}s)"/>
-    <path d="M26 31h12m-4-4 4 4-4 4" fill="none" stroke="#9a3412" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M8 18a14 14 0 0 1 14-10h20a14 14 0 0 1 14 10Z" fill="#fff" opacity=".1"/>`,
-  database: `
-    <defs><linearGradient id="{id}s" x1="0" x2="1"><stop offset="0" stop-color="#0e7490"/><stop offset=".4" stop-color="#22d3ee"/><stop offset="1" stop-color="#155e75"/></linearGradient></defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#020617"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="#0f172a"/>
-    <path d="M16 16v28c0 4 7 7 16 7s16-3 16-7V16Z" fill="url(#{id}s)"/>
-    <g fill="none" stroke="#0f172a" stroke-opacity=".5" stroke-width="1.5"><path d="M16 26c0 4 7 7 16 7s16-3 16-7"/><path d="M16 35c0 4 7 7 16 7s16-3 16-7"/></g>
-    <ellipse cx="32" cy="16" rx="16" ry="6" fill="#a5f3fc"/>
-    <path d="M22 44c4-10 10-2 14-12s6-4 8-6" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-linecap="round"/>`,
-  notepad: `
-    <defs><linearGradient id="{id}p" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fef9c3"/><stop offset="1" stop-color="#fde68a"/></linearGradient></defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#a16207"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="url(#{id}p)"/>
-    <path d="M4 16a12 12 0 0 1 12-12h32a12 12 0 0 1 12 12v2H4Z" fill="#facc15"/>
-    <g stroke="#ca8a04" stroke-opacity=".45" stroke-width="1.6" stroke-linecap="round"><path d="M14 28h36M14 36h36M14 44h24"/></g>
-    <g transform="rotate(40 44 40)"><rect x="41" y="22" width="6" height="24" rx="1.5" fill="#f97316"/><path d="M41 46l3 6 3-6Z" fill="#fde68a"/><path d="M43.2 50.4 44 52l.8-1.6Z" fill="#27272a"/><rect x="41" y="20" width="6" height="4" rx="1.5" fill="#f472b6"/></g>`,
-  // ponytail: date baked in at launch; goes stale if the app stays open past midnight.
-  calendar: `
-    <defs><linearGradient id="{id}t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f87171"/><stop offset="1" stop-color="#b91c1c"/></linearGradient></defs>
-    <rect x="4" y="7" width="56" height="54" rx="14" fill="#52525b"/>
-    <rect x="4" y="4" width="56" height="54" rx="14" fill="#fafafa"/>
-    <path d="M4 18a14 14 0 0 1 14-14h28a14 14 0 0 1 14 14v2H4Z" fill="url(#{id}t)"/>
-    <text x="32" y="16" text-anchor="middle" font-size="8" font-weight="700" fill="#fff" font-family="system-ui">${new Date().toLocaleString("en", { weekday: "short" }).toUpperCase()}</text>
-    <text x="32" y="48" text-anchor="middle" font-size="26" font-weight="700" fill="#18181b" font-family="system-ui">${new Date().getDate()}</text>`,
-};
-/** `{c}` in the art is an accent colour (file type band). */
-const appArt = (name: keyof typeof ART, cls = "h-20 w-20 drop-shadow-[0_8px_10px_rgb(0_0_0/0.45)]", c = "#94a3b8") =>
-  `<svg class="app-art ${cls} shrink-0 overflow-visible" viewBox="0 0 64 64" aria-hidden="true">${ART[name].replace(/\{id\}/g, `a${++artSeq}`).replace(/\{c\}/g, c)}</svg>`;
-
-// App art stays still until hovered: pause each one as it lands in the DOM, play while the pointer is on its button.
-const arts = (n: Node) => (n instanceof Element ? [...(n.matches(".app-art") ? [n] : []), ...n.querySelectorAll(".app-art")] : []) as SVGSVGElement[];
-// `.live` art (app headers) always plays, unless the OS asks for reduced motion.
-const stillMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
-new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => arts(n).forEach((s) => (s.classList.contains("live") && !stillMotion) || s.pauseAnimations()))))
-  .observe(document.body, { childList: true, subtree: true });
-const hoverArt = (play: boolean) => (e: MouseEvent) => {
-  const b = (e.target as Element).closest("button");
-  if (!b || b.contains(e.relatedTarget as Node)) return; // moving between children of the same button
-  arts(b).forEach((s) => s.classList.contains("live") || (play ? s.unpauseAnimations() : s.pauseAnimations()));
-};
-
-/** Amber ring spinner. */
-const spinner = (cls = "h-4 w-4") => `<span class="${cls} inline-block shrink-0 animate-spin rounded-full border-2 border-amber-500/25 border-t-amber-500"></span>`;
 /** Connection · database · schema selects (prefix q = Query view, b = Builder view). */
 const ctxBar = (p: string) => [[`bc-${p}-conn`, "plug", "text-sky-400"], [`bc-${p}-db`, "database", "text-amber-400"], [`bc-${p}-schema`, "network", "text-emerald-400"]].map(([id, ic, color]) =>
   `<label data-for="${id}" class="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 pl-2 focus-within:border-amber-500"><span class="${color}">${icon(ic as keyof typeof ICONS, "h-3.5 w-3.5")}</span>
@@ -407,16 +153,6 @@ addEventListener("mouseout", hoverArt(false));
 // Reload only on F5: Ctrl+R / Ctrl+Shift+R are swallowed. Bubble phase, so the terminal (bash reverse-search) still gets Ctrl+R first.
 addEventListener("keydown", (e) => void ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r" && e.preventDefault()));
 
-// Colour band on file icons, by extension.
-const FILE_COLORS: [RegExp, string][] = [
-  [/\.(ts|tsx|js|jsx|mjs|py|go|rs|java|c|cpp|h|php|rb|sh|bash|zsh)$/i, "#8b5cf6"],
-  [/\.(png|jpe?g|gif|webp|svg|ico|bmp)$/i, "#ec4899"],
-  [/\.(zip|gz|tgz|tar|xz|bz2|7z|rar|deb|rpm)$/i, "#f59e0b"],
-  [/\.(json|ya?ml|toml|ini|conf|cfg|env|xml)$|^\.|rc$/i, "#10b981"],
-  [/\.(md|txt|log|csv|pdf|docx?)$/i, "#3b82f6"],
-  [/\.(db|sqlite3?|sql)$/i, "#ef4444"],
-];
-const fileColor = (name: string) => FILE_COLORS.find(([re]) => re.test(name))?.[1];
 
 let logoSeq = 0;
 /** 3D-shaded sun with a curved horizon ring: the Sun Curved mark. */
@@ -459,8 +195,8 @@ const THEMES: Record<string, Theme> = {
 };
 const ZINC_STEPS = [950, 900, 800, 700, 600, 500, 400, 300, 200, 100];
 const ZINC = {
-  dark: ["#09090b", "#18181b", "#27272a", "#3f3f46", "#52525b", "#71717a", "#a1a1aa", "#d4d4d8", "#e4e4e7", "#f4f4f5"],
-  light: ["#ffffff", "#f4f4f5", "#e4e4e7", "#d4d4d8", "#a1a1aa", "#71717a", "#52525b", "#3f3f46", "#27272a", "#18181b"],
+  dark: ["#09090b", "#18181b", "#27272a", "#3f3f46", "#52525b", "#8b8b94", "#a1a1aa", "#d4d4d8", "#e4e4e7", "#f4f4f5"],
+  light: ["#ffffff", "#f4f4f5", "#e4e4e7", "#d4d4d8", "#a1a1aa", "#63636b", "#52525b", "#3f3f46", "#27272a", "#18181b"],
 };
 const PARTS = [["accent", "Accent"], ["bg", "Background"], ["panel", "Panel"], ["text", "Text"]] as const;
 type Parts = Partial<Record<(typeof PARTS)[number][0], string>>;
@@ -522,8 +258,6 @@ const SETUP_SCRIPT = `d="$HOME/${REMOTE_DIR.slice(2)}"; f="$d/${REMOTE_DB}"
 if [ -d "$d" ]; then echo dir=exists; else mkdir -p "$d" && echo dir=created; fi
 if [ -f "$f" ]; then echo db=exists; else : > "$f" && echo db=created; fi`;
 
-type LogLevel = "info" | "step" | "ok" | "warn" | "err" | "note";
-const LOG_COLOR: Record<LogLevel, string> = { info: "text-zinc-400", step: "font-semibold text-zinc-100", ok: "text-emerald-400", warn: "text-amber-400", err: "text-red-400", note: "font-medium text-sky-400" };
 
 // ---------- auth popup (password / 2FA asked by the server) ----------
 
@@ -566,17 +300,14 @@ function cancelAuth(sid: number) {
 
 // ---------- new UI ----------
 
-type Tab = { key: number; sid: number; conn: Conn; pane: HTMLElement; status: Status; close: () => void; where: string };
+type Tab = { key: number; sid: number; conn: Conn; pane: HTMLElement; status: Status; close: () => void; where: string; unsaved: () => string[] };
+
 let sidSeq = 0;
 const tabs: Tab[] = [];
 let activeKey = 0;
 let tabSeq = 0;
 let conns: Conn[] = [];
 
-const dot = (s: Status | undefined) =>
-  `<span class="inline-block h-2 w-2 shrink-0 rounded-full ${
-    s === "live" ? "bg-emerald-400" : s === "connecting" ? "animate-pulse bg-amber-400" : s === "closed" ? "bg-red-500" : "bg-zinc-600"
-  }"></span>`;
 
 async function app() {
   document.body.className = "bg-zinc-950 text-zinc-100 antialiased";
@@ -599,7 +330,7 @@ async function app() {
         <nav id="list" class="flex-1 space-y-0.5 overflow-auto px-3 pb-3"></nav>
       </aside>
       <main class="flex min-w-0 flex-1 flex-col">
-        <div id="tabs" class="flex h-11 shrink-0 items-end gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-900 px-2"></div>
+        <div id="tabs" role="tablist" aria-label="Open machines" class="flex h-11 shrink-0 items-end gap-1 overflow-x-auto border-b border-zinc-800 bg-zinc-900 px-2"></div>
         <div id="stage" class="relative flex-1"></div>
       </main>
     </div>
@@ -901,7 +632,7 @@ async function app() {
             <div id="bc-editor" class="h-64 shrink-0 overflow-hidden"></div>
             <div id="bc-split" data-split="bc-editor" title="Drag to resize" class="h-1.5 shrink-0 cursor-row-resize border-y border-zinc-800 bg-zinc-900 hover:bg-amber-500/40"></div>
             <div class="flex shrink-0 items-center border-b border-zinc-800 px-2 py-0.5 text-xs"><span class="text-zinc-500">Results</span><span id="bc-q-info" class="ml-3 font-mono text-zinc-500"></span><span class="ml-auto flex items-center gap-2">${updBar("bc-q")}${tb("bc-q-csv", "download", "Export results")}</span></div>
-            <div id="bc-qgrid" class="min-h-0 flex-1 overflow-auto"><p class="py-10 text-center text-sm text-zinc-600">Ctrl+Enter runs the statement under the cursor · Ctrl+Space suggests tables and columns</p></div>
+            <div id="bc-qgrid" class="min-h-0 flex-1 overflow-auto"><p class="py-10 text-center text-sm text-zinc-500">Ctrl+Enter runs the statement under the cursor · Ctrl+Space suggests tables and columns</p></div>
           </section>
           <section data-view="builder" class="hidden min-h-0 flex-1 flex-col">
             <div class="flex shrink-0 items-end gap-1 border-b border-zinc-800 px-2 pt-1 text-xs">
@@ -930,7 +661,7 @@ async function app() {
             </div>
             <div data-split="bc-qb" title="Drag to resize" class="h-1.5 shrink-0 cursor-row-resize border-y border-zinc-800 bg-zinc-900 hover:bg-amber-500/40"></div>
             <div class="flex shrink-0 items-center border-b border-zinc-800 px-2 py-0.5 text-xs"><span class="text-zinc-500">Results</span><span id="bc-b-info" class="ml-3 font-mono text-zinc-500"></span><span class="ml-auto flex items-center gap-2">${updBar("bc-b")}${tb("bc-b-csv", "download", "Export results")}</span></div>
-            <div id="bc-bgrid" class="min-h-0 flex-1 overflow-auto"><p class="py-10 text-center text-sm text-zinc-600">Link a table to Result, then Run</p></div>
+            <div id="bc-bgrid" class="min-h-0 flex-1 overflow-auto"><p class="py-10 text-center text-sm text-zinc-500">Link a table to Result, then Run</p></div>
           </section>
         </main>
       </div>
@@ -1073,7 +804,7 @@ async function app() {
             <button id="post-send" class="rounded-lg bg-amber-500 px-5 py-2 text-sm font-semibold text-black hover:bg-amber-400 disabled:opacity-40">Send</button>
           </div>
           <div class="grid grid-cols-2 gap-3">
-            <label class="text-xs text-zinc-400">Headers <span class="text-zinc-600">(Key: Value per line)</span>
+            <label class="text-xs text-zinc-400">Headers <span class="text-zinc-500">(Key: Value per line)</span>
               <textarea name="h" rows="5" spellcheck="false" placeholder="Content-Type: application/json&#10;Authorization: Bearer ..." class="mt-1 block w-full resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-amber-500"></textarea></label>
             <label class="text-xs text-zinc-400">Body
               <textarea name="b" rows="5" spellcheck="false" placeholder='{"name": "sun"}' class="mt-1 block w-full resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-amber-500"></textarea></label>
@@ -1118,20 +849,6 @@ async function app() {
                 <button data-img="src" title="Images as Markdown code" class="grid h-7 w-9 place-items-center rounded-md">${icon("code")}</button>
               </span>
             </div>
-            <div id="np-paperset" class="space-y-3">
-              <div>
-                <span class="text-xs text-zinc-500">Paper</span>
-                <div class="mt-1.5 grid grid-cols-4 gap-1.5">
-                  ${NP_PAPERS.map(([v, l]) => `<button data-paper="${v}" title="${l}" class="np-paperopt grid place-items-center rounded-lg p-1.5 hover:bg-zinc-800"><span class="np-swatch" data-paper="${v}"></span></button>`).join("")}
-                </div>
-              </div>
-              <div class="flex items-center justify-between">
-                <span class="text-xs text-zinc-500">Orientation</span>
-                <span class="flex items-center gap-0.5 rounded-lg border border-zinc-700 p-0.5">
-                  ${NP_ORIENTS.map(([v, l]) => `<button data-orient="${v}" title="${l}" class="np-paperopt grid h-7 w-9 place-items-center rounded-md"><span class="${v === "portrait" ? "h-4 w-3" : "h-3 w-4"} rounded-[2px] border-[1.5px] border-current"></span></button>`).join("")}
-                </span>
-              </div>
-            </div>
             <div>
               <span class="text-xs text-zinc-500">Font</span>
               <div id="np-font" class="mt-1.5 space-y-0.5">
@@ -1150,7 +867,7 @@ async function app() {
         <div class="flex min-w-0 flex-1 flex-col">
       <div id="np-list" class="grid min-h-0 flex-1 auto-rows-min grid-cols-[repeat(auto-fill,7.5rem)] content-start gap-2 overflow-auto p-1"></div>
       <div id="np-peek" class="np-peek pointer-events-none fixed z-[70] hidden w-[30rem]"></div>
-      <div id="np-desk" class="hidden min-h-0 flex-1 overflow-auto px-4 py-6">
+      <div id="np-desk" class="hidden min-h-0 flex-1 overflow-auto">
         <div id="np-text" class="np-paper" spellcheck="false"></div>
       </div>
       <dialog id="np-newdlg" class="fixed inset-0 m-auto h-fit w-[32rem] max-w-[94vw] rounded-2xl border border-zinc-800 bg-zinc-900 p-0 text-zinc-100 backdrop:bg-black/70">
@@ -1161,18 +878,6 @@ async function app() {
           </div>
           <p class="text-[11px] font-medium uppercase tracking-wider text-zinc-500">File name</p>
           <input name="npname" spellcheck="false" autocomplete="off" class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-sm outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20" />
-          <p class="text-[11px] font-medium uppercase tracking-wider text-zinc-500">Paper</p>
-          <div class="grid grid-cols-4 gap-2">${NP_PAPERS.map(([v, l]) => `
-            <label class="flex cursor-pointer flex-col items-center gap-2 rounded-xl border border-zinc-800 p-2 text-xs has-[:checked]:border-amber-500 has-[:checked]:bg-amber-500/10">
-              <input type="radio" name="paper" value="${v}" class="sr-only" />
-              <span class="grid h-24 place-items-center"><span class="np-paper np-mini" data-paper="${v}"></span></span>${l}</label>`).join("")}
-          </div>
-          <p class="text-[11px] font-medium uppercase tracking-wider text-zinc-500">Orientation</p>
-          <div class="grid grid-cols-2 gap-2">${NP_ORIENTS.map(([v, l]) => `
-            <label class="flex cursor-pointer items-center justify-center gap-2.5 rounded-xl border border-zinc-800 p-2.5 text-sm has-[:checked]:border-amber-500 has-[:checked]:bg-amber-500/10">
-              <input type="radio" name="orient" value="${v}" class="sr-only" />
-              <span class="${v === "portrait" ? "h-6 w-[17px]" : "h-[17px] w-6"} rounded-[3px] border-2 border-current"></span>${l}</label>`).join("")}
-          </div>
           <div class="flex justify-end gap-2 pt-2">
             <button value="" class="rounded-lg px-4 py-2 text-sm text-zinc-400 outline-none hover:bg-zinc-800 focus-visible:ring-2 focus-visible:ring-amber-500/50">Cancel</button>
             <button value="ok" class="rounded-lg bg-amber-500 px-4 py-2 text-sm font-medium text-black outline-none hover:bg-amber-400 focus-visible:ring-2 focus-visible:ring-amber-500/50">Create</button>
@@ -1389,7 +1094,7 @@ async function app() {
   const drawHist = () => {
     $("#post-hist").innerHTML = postHist.map((r, i) => `<li data-h="${i}" title="${esc(r.u)}" class="flex cursor-pointer gap-2 rounded-lg px-2 py-1.5 font-mono text-xs hover:bg-zinc-800">
       <span class="w-12 shrink-0 font-semibold text-amber-400">${esc(r.m)}</span><span class="truncate text-zinc-300">${esc(r.u.replace(/^https?:\/\//, ""))}</span></li>`).join("")
-      || `<li class="py-6 text-center text-sm text-zinc-600">No requests yet</li>`;
+      || `<li class="py-6 text-center text-sm text-zinc-500">No requests yet</li>`;
   };
   // Collections: requests saved as %APPDATA%\Sun Curved\post\<folders>\<name>.json (Rust pt_* commands), shown as an ASCII tree.
   type PtItem = { p: string; dir: boolean; text: string; r?: PostReq };
@@ -1410,15 +1115,15 @@ async function app() {
       const kids = ptItems.filter((x) => ptParent(x.p) === dir).sort((a, b) => +b.dir - +a.dir || a.p.localeCompare(b.p));
       return kids.map((x, i) => {
         const last = i === kids.length - 1, on = x.p === ptCur, shut = ptShut.has(x.p);
-        const head = `<span class="text-zinc-600">${pre}${last ? "└─ " : "├─ "}</span>`;
+        const head = `<span class="text-zinc-500">${pre}${last ? "└─ " : "├─ "}</span>`;
         const body = x.dir
-          ? `<span class="${x.p === ptDir ? "text-sky-300" : "text-sky-500"}">${esc(ptLeaf(x.p))}/</span>${shut ? `<span class="ml-1 text-zinc-600">…</span>` : ""}`
+          ? `<span class="${x.p === ptDir ? "text-sky-300" : "text-sky-500"}">${esc(ptLeaf(x.p))}/</span>${shut ? `<span class="ml-1 text-zinc-500">…</span>` : ""}`
           : `<span class="mr-1.5 w-9 shrink-0 text-[10px] font-semibold ${on ? "text-amber-400" : "text-amber-500/70"}">${esc(x.r?.m ?? "?")}</span><span class="truncate ${on ? "text-amber-300" : "text-zinc-300"}">${on ? "▶ " : ""}${esc(ptLeaf(x.p))}</span>${on && ptDirty() ? `<span class="ml-auto pl-1 text-amber-400">●</span>` : ""}`;
         return `<li data-pt="${esc(x.p)}" class="flex cursor-pointer items-center whitespace-pre rounded px-1 hover:bg-zinc-800 ${on ? "bg-amber-500/10" : ""}">${head}${body}</li>`
           + (x.dir && !shut ? tree(x.p, pre + (last ? "   " : "│  ")) : "");
       }).join("");
     };
-    $("#pt-tree").innerHTML = tree("", "") || `<li class="px-2 py-6 text-center text-zinc-600">empty — Ctrl+S saves the current request</li>`;
+    $("#pt-tree").innerHTML = tree("", "") || `<li class="px-2 py-6 text-center text-zinc-500">empty — Ctrl+S saves the current request</li>`;
     const parts = (ptCur || ptJoin(ptDir, "untitled")).split("/");
     $("#pt-crumb").innerHTML = parts.map((s, i) => i < parts.length - 1 ? `<span class="text-sky-400">${esc(s)}/</span>` : `<span class="${ptCur ? "text-amber-400" : "italic text-zinc-500"}">${esc(s)}${ptCur ? ".json" : ""}</span>`).join("")
       + (ptDirty() ? `<span class="ml-2 text-amber-400" title="Unsaved changes">●</span>` : "");
@@ -1563,7 +1268,7 @@ async function app() {
           <div class="manual cal-md min-w-0 flex-1 break-words">${calMd(it.x)}</div>
           <button data-del="${i}" title="Delete" class="rounded p-1 text-zinc-500 opacity-0 hover:text-red-400 group-hover:opacity-100">${icon("x", "h-4 w-4")}</button>
         </li>`).join("")
-      : `<li class="py-6 text-center text-sm text-zinc-600">No items</li>`;
+      : `<li class="py-6 text-center text-sm text-zinc-500">No items</li>`;
     $("#cal-list").querySelectorAll<HTMLInputElement>("input[type=checkbox]").forEach((c) => (c.disabled = false)); // marked renders task boxes disabled
   };
   const saveDay = (items: CalItem[]) => {
@@ -1588,7 +1293,7 @@ async function app() {
           ? `<span class="grid h-9 w-9 place-items-center rounded-full bg-amber-500 font-bold text-black">${d.getDate()}</span>`
           : `<span class="grid h-9 w-9 place-items-center font-semibold ${out ? "" : i % 7 === 0 || i % 7 === 6 ? "text-rose-400" : "text-zinc-100"}">${d.getDate()}</span>`;
         const dot = calNotes[calKey(d)] ? `<span class="ml-3 block h-2 w-2 rounded-full bg-amber-400"></span>` : "";
-        return `<button data-day="${i - lead + 1}" class="rounded-xl border p-2 text-left align-top hover:border-zinc-500 ${sel ? "border-amber-500 bg-zinc-800" : today ? "border-amber-500/50 bg-zinc-900" : "border-zinc-700 bg-zinc-900"} ${out ? "text-zinc-600 opacity-50" : ""}">${num}${dot}</button>`;
+        return `<button data-day="${i - lead + 1}" class="rounded-xl border p-2 text-left align-top hover:border-zinc-500 ${sel ? "border-amber-500 bg-zinc-800" : today ? "border-amber-500/50 bg-zinc-900" : "border-zinc-700 bg-zinc-900"} ${out ? "text-zinc-500 opacity-50" : ""}">${num}${dot}</button>`;
       }).join("");
     drawDay();
   };
@@ -1639,573 +1344,7 @@ async function app() {
   $("#cal-cancel").onclick = () => $<HTMLDialogElement>("#cal-dlg").close();
   $("#cal-close").onclick = () => calPage.classList.replace("flex", "hidden");
 
-  // ----- Notepad: a list of plain-text notes (newest edit first); open one to edit, saved on every keystroke -----
-  type Note = { id: number; name: string; text: string; t: number; folder?: string };
-  // Files live in %APPDATA%\Sun Curved\notepad\[<folder>\]<name>.md (see np_* in lib.rs); id = file creation time.
-  // ponytail: one level of folders (no folders inside folders), add nesting if people ask
-  const npPage = $("#notepad"), npText = $("#np-text"), npList = $("#np-list");
-  // live Markdown on the page: markup shows only on the line being edited (same editor as the calendar)
-  let npLoading = false; // set() also fires onChange; that isn't an edit
-  const npEd = createMdEditor(npText, { placeholder: "Type anything…  # heading  **bold**  - [ ] task", onSubmit: () => {}, onChange: () => npLoading || npEdited(),
-    blocks: {
-      menu: (e, items) => contextMenu(e, items.map(([l, run]): MenuItem => [l, l === "Delete" ? "trash" : l === "Duplicate" ? "plus" : "pencil", run])),
-      // /image and Ctrl+V: bytes go to notepad/.assets/ (Rust), the note links .assets/<name>
-      saveImage: async (f) => {
-        const ext = (f.type.split("/")[1] ?? "png").replace("jpeg", "jpg");
-        const name = await invoke<string>("np_save_image", new Uint8Array(await f.arrayBuffer()), { headers: { "x-ext": ext } }).catch((e) => { npErr(e); throw e; });
-        return `.assets/${name}`;
-      },
-    } });
-  // show .assets/ pictures from disk (blob URLs, loaded once per file); web images load as they are
-  const npImgs = new Map<string, Promise<string>>();
-  const npImgSrc = (url: string) => {
-    if (/^(https?|data|blob):/i.test(url)) return url;
-    const name = url.split("/").pop() ?? "";
-    if (!npImgs.has(name)) npImgs.set(name, invoke<ArrayBuffer>("np_image", { name }).then((b) => URL.createObjectURL(new Blob([b]))).catch(() => ""));
-    return npImgs.get(name)!;
-  };
-  setImageResolver(npImgSrc);
-  npText.onmousedown = (e) => void (npEditing && e.target === npText && (e.preventDefault(), npEd.focus())); // click in the margins → keep typing
-  const npErr = (e: unknown) => { $("#np-meta").textContent = `⚠ ${e}`; };
-  const np = <T,>(cmd: string, a: Record<string, unknown>) => invoke<T>(cmd, a).catch((e) => { npErr(e); throw e; });
-  const npWrite = (n: Note) => np<number>("np_write", { folder: n.folder ?? "", name: n.name, text: n.text });
-  // a name Windows accepts as a file name (the UI name IS the file name)
-  const npClean = (s: string) => s.replace(/[<>:"/\\|?*\x00-\x1f]/g, "-").trim().replace(/[. ]+$/, "") || "Note";
-  let npDirs: string[] = [], notes: Note[] = [];
-  const npUnique = (name: string, folder: string | undefined, skip?: Note) => {
-    const taken = (s: string) => notes.some((n) => n !== skip && (n.folder ?? "") === (folder ?? "") && n.name.toLowerCase() === s.toLowerCase());
-    let s = npClean(name);
-    for (let i = 2; taken(s); i++) s = `${npClean(name)} (${i})`;
-    return s;
-  };
-  try {
-    ({ dirs: npDirs, notes } = await invoke<{ dirs: string[]; notes: Note[] }>("np_list"));
-    notes.forEach((n) => n.folder ?? delete n.folder); // Rust sends null for top level
-    npDirs.sort((a, b) => a.localeCompare(b));
-  } catch (e) { console.error("notepad load", e); }
-  // one-time move from the localStorage versions to files; pins/recent follow the new ids
-  let old: Note[] = [];
-  try { old = JSON.parse(localStorage.notepadFiles ?? "[]"); } catch {}
-  if (localStorage.notepad) old.push({ id: 0, name: "Note", text: localStorage.notepad, t: Date.now() });
-  if (old.length || localStorage.notepadFolders) {
-    try {
-      let oldDirs: string[] = [];
-      try { oldDirs = JSON.parse(localStorage.notepadFolders ?? "[]"); } catch {}
-      const dirMap = new Map(oldDirs.map((d) => [d, npClean(d)]));
-      for (const d of new Set(dirMap.values())) if (!npDirs.includes(d)) await invoke("np_mkdir", { folder: d }), npDirs.push(d);
-      const idMap = new Map<string, number>();
-      for (const o of old) {
-        const folder = o.folder && dirMap.get(o.folder);
-        const n: Note = { id: 0, name: npUnique(o.name, folder), text: o.text, t: o.t, folder };
-        notes.push(n);
-        n.id = await invoke<number>("np_write", { folder: folder ?? "", name: n.name, text: n.text });
-        idMap.set(`${o.id}`, n.id);
-      }
-      const pins: string[] = JSON.parse(localStorage.notepadPins ?? "[]"), rec: number[] = JSON.parse(localStorage.notepadRecent ?? "[]");
-      localStorage.notepadPins = JSON.stringify(pins.map((p) => (p[0] === "n" ? `n:${idMap.get(p.slice(2))}` : `d:${dirMap.get(p.slice(2)) ?? p.slice(2)}`)));
-      localStorage.notepadRecent = JSON.stringify(rec.map((id) => idMap.get(`${id}`)));
-      ["notepad", "notepadFiles", "notepadFolders"].forEach((k) => localStorage.removeItem(k)); // only after every write succeeded
-    } catch (e) { console.error("notepad migrate", e); } // old data stays in localStorage; next start tries again
-  }
-  let npDir: string | null = null; // folder being viewed, null = top level
-  let npOpen: Note | null = null;
-  const stamp = (t: number) => new Date(t).toLocaleString("sv").slice(0, 16).replace(":", "."); // 2026-11-12 15.30 (no ":" in file names)
-  const npInfo = () => {
-    showWhere();
-    const ti = $<HTMLInputElement>("#np-title");
-    ti.readOnly = !npOpen;
-    if (document.activeElement !== ti) ti.value = npOpen ? npOpen.name : npDir ?? "";
-    $("#np-meta").textContent = npOpen
-      ? `${npOpen.folder ? `${npOpen.folder} · ` : ""}${npEd.get().split("\n").length} lines · ${npEd.get().length} chars`
-      : `${npDir ? notes.filter((n) => n.folder === npDir).length : notes.length} notes`;
-  };
-  // sidebar: pinned notes/folders ("n:<id>" | "d:<name>") + the 10 most recently opened notes (ids, newest first)
-  const npLoad = (k: string): (string | number)[] => {
-    try { return JSON.parse(localStorage[k] ?? "[]"); } catch { return []; }
-  };
-  let npPins = npLoad("notepadPins") as string[];
-  const npSaveSide = () => (localStorage.notepadPins = JSON.stringify(npPins));
-  // Recent = the 10 most recently opened notes, kept in sqlite (id = note id, at = when opened)
-  await db.execute("CREATE TABLE IF NOT EXISTS notepad_recent (id INTEGER PRIMARY KEY, at INTEGER NOT NULL)");
-  if (localStorage.notepadRecent) { // one-time move from localStorage (list is newest first)
-    const old = npLoad("notepadRecent") as number[];
-    for (const [i, id] of old.entries()) if (id) await db.execute("INSERT OR IGNORE INTO notepad_recent VALUES ($1, $2)", [id, Date.now() - i]);
-    localStorage.removeItem("notepadRecent");
-  }
-  let npRecent = (await db.select<{ id: number }[]>("SELECT id FROM notepad_recent ORDER BY at DESC LIMIT 10")).map((r) => r.id);
-  const npTouch = async (id: number) => {
-    npRecent = [id, ...npRecent.filter((x) => x !== id)].slice(0, 10);
-    await db.execute("INSERT OR REPLACE INTO notepad_recent VALUES ($1, $2)", [id, Date.now()]);
-    await db.execute("DELETE FROM notepad_recent WHERE id NOT IN (SELECT id FROM notepad_recent ORDER BY at DESC LIMIT 10)");
-  };
-  // Page setup per note, picked in the New dialog and logged in sqlite (id = note id). Notes without a row: plain portrait.
-  // Font is per note too, picked on the page (toolbar); a new note starts with the last font picked.
-  type NpMeta = { paper: string; orient: string; font?: string };
-  await db.execute("CREATE TABLE IF NOT EXISTS notepad_meta (id INTEGER PRIMARY KEY, paper TEXT NOT NULL, orient TEXT NOT NULL, created INTEGER NOT NULL)");
-  try { await db.execute("ALTER TABLE notepad_meta ADD COLUMN font TEXT"); } catch {} // already there
-  const npMeta = new Map((await db.select<(NpMeta & { id: number })[]>("SELECT id, paper, orient, font FROM notepad_meta"))
-    .map((r): [number, NpMeta] => [r.id, { paper: r.paper, orient: r.orient, font: r.font ?? undefined }]));
-  const npMetaOf = (n: Note): NpMeta => npMeta.get(n.id) ?? { paper: "", orient: "portrait" };
-  const npSetMeta = (id: number, m: NpMeta) => (npMeta.set(id, m), db.execute(
-    "INSERT INTO notepad_meta (id, paper, orient, font, created) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(id) DO UPDATE SET paper = excluded.paper, orient = excluded.orient, font = excluded.font",
-    [id, m.paper, m.orient, m.font ?? null, Date.now()]).catch(npErr));
-  const npFontList = $("#np-font");
-  const npApply = (m: NpMeta) => {
-    const f = NP_FONTS.find((x) => x[0] === m.font) ?? NP_FONTS[0];
-    npText.dataset.paper = m.paper;
-    npText.dataset.orient = m.orient;
-    npText.style.setProperty("--np-font", f[2]);
-    npFontList.querySelectorAll<HTMLElement>("[data-font]").forEach((b) => b.classList.toggle("on", b.dataset.font === f[0]));
-    $("#np-paperset").querySelectorAll<HTMLElement>("button").forEach((b) =>
-      b.classList.toggle("on", b.dataset.paper !== undefined ? b.dataset.paper === m.paper : b.dataset.orient === m.orient));
-  };
-  // paper style / orientation of the open note, changed from the tools dropdown (logged in notepad_meta)
-  $("#np-paperset").onclick = (e) => {
-    const b = (e.target as Element).closest<HTMLElement>("button");
-    if (!b || !npOpen) return;
-    const m = { ...npMetaOf(npOpen), ...(b.dataset.paper !== undefined ? { paper: b.dataset.paper } : { orient: b.dataset.orient! }) };
-    npApply(m);
-    npSetMeta(npOpen.id, m);
-  };
-  npFontList.onclick = (e) => {
-    const b = (e.target as Element).closest<HTMLElement>("[data-font]");
-    if (!b || !npOpen) return;
-    const m = { ...npMetaOf(npOpen), font: b.dataset.font };
-    localStorage.notepadFont = m.font;
-    npApply(m);
-    npSetMeta(npOpen.id, m);
-  };
-  // New dialog: resolves to the chosen setup (starts from the last one used), or null on cancel
-  const npAskMeta = () => {
-    const dlg = $<HTMLDialogElement>("#np-newdlg"), f = dlg.querySelector("form")!;
-    let last: NpMeta = { paper: "", orient: "portrait" };
-    try { last = { ...last, ...JSON.parse(localStorage.notepadLast ?? "{}") }; } catch {}
-    const minis = () => dlg.querySelectorAll<HTMLElement>(".np-mini").forEach((s) => (s.dataset.orient = (f.elements.namedItem("orient") as RadioNodeList).value));
-    (f.elements.namedItem("paper") as RadioNodeList).value = last.paper;
-    (f.elements.namedItem("orient") as RadioNodeList).value = last.orient;
-    f.onchange = minis;
-    minis();
-    const nameIn = f.elements.namedItem("npname") as HTMLInputElement;
-    nameIn.value = stamp(Date.now());
-    nameIn.onkeydown = (e) => void (e.key === "Enter" && (e.preventDefault(), dlg.close("ok"))); // Enter = Create, not the first button (Cancel)
-    dlg.returnValue = "";
-    dlg.showModal();
-    nameIn.select();
-    return new Promise<(NpMeta & { name: string }) | null>((res) => dlg.addEventListener("close", () => {
-      if (dlg.returnValue !== "ok") return res(null);
-      const m = { paper: (f.elements.namedItem("paper") as RadioNodeList).value, orient: (f.elements.namedItem("orient") as RadioNodeList).value };
-      localStorage.notepadLast = JSON.stringify(m);
-      res({ ...m, name: nameIn.value.trim() || stamp(Date.now()) });
-    }, { once: true }));
-  };
-  const npForget = (id: number) => ((npRecent = npRecent.filter((x) => x !== id)), db.execute("DELETE FROM notepad_recent WHERE id = $1", [id]));
-  const npKey = (x: Note | string) => (typeof x === "string" ? `d:${x}` : `n:${x.id}`);
-  const npTogglePin = (x: Note | string) => {
-    const k = npKey(x);
-    npPins = npPins.includes(k) ? npPins.filter((p) => p !== k) : [...npPins, k];
-    npSaveSide();
-    npSideDraw();
-  };
-  const npPinItem = (x: Note | string): MenuItem => npPins.includes(npKey(x)) ? ["Unpin", "x", () => npTogglePin(x)] : ["Pin to sidebar", "plus", () => npTogglePin(x)];
-  // per note/folder look (any colour + any Lucide icon), keyed like pins ("n:<id>" | "d:<name>")
-  type Look = { color?: string; icon?: string };
-  let npLooks: Record<string, Look> = {};
-  try { npLooks = JSON.parse(localStorage.notepadLook ?? "{}"); } catch {}
-  const npLook = (x: Note | string): Look => {
-    const l = npLooks[npKey(x)] ?? {};
-    return { color: /^#[0-9a-f]{6}$/i.test(l.color ?? "") ? l.color : undefined, icon: l.icon }; // only a hex reaches the SVG
-  };
-  const npSetLook = (k: string, patch: Look) => {
-    const l = { ...npLooks[k], ...patch };
-    (Object.keys(l) as (keyof Look)[]).forEach((p) => l[p] || delete l[p]);
-    if (Object.keys(l).length) npLooks[k] = l; else delete npLooks[k];
-    localStorage.notepadLook = JSON.stringify(npLooks);
-    npDraw();
-  };
-  const npLookItems = (x: Note | string, e: MouseEvent): MenuItem[] => {
-    const k = npKey(x);
-    return [
-      ["Color…", "pencil", () => {
-        // native picker, anchored where the right-click was
-        const i = Object.assign(document.createElement("input"), { type: "color", value: npLook(x).color ?? (typeof x === "string" ? "#f5c542" : "#fbbf24") });
-        i.style.cssText = `position:fixed;left:${e.clientX}px;top:${e.clientY}px;width:1px;height:1px;opacity:0;pointer-events:none`;
-        document.body.append(i);
-        i.oninput = () => npSetLook(k, { color: i.value });
-        i.onchange = i.onblur = () => i.remove();
-        i.click();
-      }],
-      ["Icon…", "image", async () => {
-        const v = await pickIcon();
-        if (v !== null) npSetLook(k, { icon: v });
-      }],
-      ...(npLooks[k] ? [["Reset color & icon", "x", () => npSetLook(k, { color: "", icon: "" })] as MenuItem] : []),
-    ];
-  };
-  const npSideDraw = () => {
-    const byId = new Map(notes.map((n) => [n.id, n]));
-    npPins = npPins.filter((p) => (p[0] === "d" ? npDirs.includes(p.slice(2)) : byId.has(+p.slice(2)))); // drop deleted ones
-    npRecent = npRecent.filter((id) => byId.has(id));
-    // same 3D icons (and picked colour/icon) as the grid, just small
-    const row = (attr: string, art: string, name: string, sub: string, on: boolean) =>
-      `<button ${attr} class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1 text-left ${on ? "bg-amber-500/15 text-amber-400" : "hover:bg-zinc-800"}">
-        ${art}
-        <span class="min-w-0 flex-1 truncate text-sm">${esc(name)}</span>${sub ? `<span class="shrink-0 font-mono text-[10px] text-zinc-500">${sub}</span>` : ""}</button>`;
-    const dirArt = (d: string) => npFolderSvg(notes.filter((n) => n.folder === d).length, npLook(d), NP_SMALL);
-    const noteArt = (n: Note) => npNoteSvg(npLook(n), NP_SMALL);
-    const head = (t: string) => `<p class="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">${t}</p>`;
-    const pins = npPins.map((p) =>
-      p[0] === "d"
-        ? row(`data-sdir="${esc(p.slice(2))}"`, dirArt(p.slice(2)), p.slice(2), "", npDir === p.slice(2) && !npOpen)
-        : row(`data-sn="${p.slice(2)}"`, noteArt(byId.get(+p.slice(2))!), byId.get(+p.slice(2))!.name, "", npOpen?.id === +p.slice(2)));
-    const recent = npRecent.map((id) => byId.get(id)!).map((n) => row(`data-sn="${n.id}"`, noteArt(n), n.name, new Date(n.t).toLocaleTimeString("sv").slice(0, 5), npOpen?.id === n.id));
-    $("#np-side").innerHTML =
-      head("Pinned") + (pins.join("") || `<p class="px-2.5 py-1 text-xs text-zinc-600">Right-click a note or folder → Pin</p>`) +
-      `<div class="my-2 border-t border-zinc-800"></div>` +
-      head("Recent") + (recent.join("") || `<p class="px-2.5 py-1 text-xs text-zinc-600">Notes you open show up here</p>`);
-  };
-  $("#np-side").onclick = (e) => {
-    const t = e.target as Element, n = t.closest<HTMLElement>("[data-sn]"), d = t.closest<HTMLElement>("[data-sdir]");
-    if (n) npShow(notes.find((x) => x.id === +n.dataset.sn!) ?? null);
-    else if (d) (npDir = d.dataset.sdir!), npShow(null);
-  };
-  $("#np-side").oncontextmenu = (e) => {
-    const t = e.target as Element, n = t.closest<HTMLElement>("[data-sn]"), d = t.closest<HTMLElement>("[data-sdir]")?.dataset.sdir;
-    const note = n && notes.find((x) => x.id === +n.dataset.sn!);
-    if (note) contextMenu(e, [["Open", "file", () => npShow(note)], npPinItem(note), ...(npRecent.includes(note.id) ? [["Remove from recent", "x", () => (npForget(note.id), npSideDraw())] as MenuItem] : [])]);
-    else if (d) contextMenu(e, [["Open", "folder", () => ((npDir = d), npShow(null))], npPinItem(d)]);
-    else e.preventDefault();
-  };
-  // rename the open note right in its title: Enter / leaving the box saves, Esc puts the old name back
-  const npTitle = $<HTMLInputElement>("#np-title");
-  npTitle.onkeydown = (e) => {
-    if (e.key === "Enter") npTitle.blur();
-    else if (e.key === "Escape") (npTitle.value = npOpen?.name ?? ""), npTitle.blur();
-  };
-  npTitle.onchange = async () => {
-    const n = npOpen, name = npTitle.value.trim();
-    if (n && name && name !== n.name) await npMove(n, n.folder, name).catch(() => {}), npDraw();
-    npInfo();
-  };
-  // a note opens rendered and read-only; Edit (tools dropdown) unlocks it
-  let npEditing = false;
-  const npSetEdit = (on: boolean) => {
-    npEditing = on;
-    npEd.editable(on);
-    $("#np-edit").innerHTML = on ? `${icon("check")} Done editing` : `${icon("pencil")} Edit`;
-    $("#np-tools-btn").classList.toggle("text-amber-400", on);
-    if (on) npEd.focus();
-  };
-  $("#np-edit").onclick = () => (npTools(false), npSetEdit(!npEditing));
-  const npShow = (n: Note | null, edit = false) => {
-    npOpen = n;
-    npList.classList.toggle("hidden", !!n);
-    $("#np-desk").classList.toggle("hidden", !n);
-    $("#np-new").classList.toggle("hidden", !!n);
-    $("#np-tools").classList.toggle("hidden", !n);
-    $("#np-tools").classList.toggle("flex", !!n);
-    if (n) npApply(npMetaOf(n));
-    $("#np-newdir").classList.toggle("hidden", !!n || !!npDir);
-    if (n) npTouch(n.id).catch(console.error);
-    npSideDraw();
-    if (n) (npLoading = true), npEd.set(n.text), (npLoading = false), npSetEdit(edit);
-    else npDraw();
-    npInfo();
-  };
-  // 3D-ish icons for the Notepad grid; gradient ids must be unique per instance (hidden duplicates break url(#id))
-  let npSeq = 0;
-  const npPaper = (x: number, r: number) =>
-    `<g transform="rotate(${r} ${x + 14} 40)"><rect x="${x}" y="9" width="28" height="36" rx="2" fill="#fff" stroke="#d4d4d8" stroke-width=".6"/>
-     <path d="M${x + 5} 16h18M${x + 5} 21h14M${x + 5} 26h18M${x + 5} 31h11" stroke="#a1a1aa" stroke-width="1.6" stroke-linecap="round"/></g>`;
-  // stop colour: the default hex, or the picked colour mixed toward white/black
-  const npStop = (o: string, def: string, c: string | undefined, to: string, pct: number) =>
-    `<stop offset="${o}" style="stop-color:${c ? `color-mix(in srgb, ${c} ${pct}%, ${to})` : def}"/>`;
-  // the picked Lucide icon laid over the big icon (top = vertical centre in %)
-  // [svg class, overlaid icon class]: the grid's big icon, or the sidebar's small one
-  const NP_BIG = ["h-20 w-20 drop-shadow-[0_6px_8px_rgb(0_0_0/0.18)]", "h-7 w-7"], NP_SMALL = ["h-6 w-6 drop-shadow-[0_1px_2px_rgb(0_0_0/0.2)]", "h-2.5 w-2.5"];
-  const npBadge = (svg: string, l: Look, top: number, cls: string, color: string, sz: string[]) =>
-    l.icon ? `<span class="relative shrink-0">${svg}<span class="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 ${cls}" style="top:${top}%;${color && `color:${color}`}">${lucide(l.icon, sz[1])}</span></span>` : svg;
-  const npFolderSvg = (count: number, l: Look = {}, sz = NP_BIG) => {
-    const k = ++npSeq, c = l.color;
-    return npBadge(`<svg viewBox="0 0 64 56" class="${sz[0]} shrink-0" aria-hidden="true">
-      <defs>
-        <linearGradient id="npfb${k}" x1="0" y1="0" x2="0" y2="1">${npStop("0", "#f5c542", c, "black", 90)}${npStop("1", "#d99a0b", c, "black", 70)}</linearGradient>
-        <linearGradient id="npff${k}" x1="0" y1="0" x2="0" y2="1">${npStop("0", "#ffe9a3", c, "white", 45)}${npStop(".55", "#fcd25a", c, "white", 80)}${npStop("1", "#f0b429", c, "white", 100)}</linearGradient>
-      </defs>
-      <path d="M5 6a3 3 0 0 1 3-3h15l5 5h28a3 3 0 0 1 3 3v38a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3Z" fill="url(#npfb${k})"/>
-      ${count > 1 ? npPaper(26, 7) : ""}${count > 0 ? npPaper(16, -4) : ""}
-      <path d="M3 22a3 3 0 0 1 3-3h52a3 3 0 0 1 3 3.3l-2.6 26.4A3 3 0 0 1 55.4 51H8.6a3 3 0 0 1-3-2.7Z" fill="url(#npff${k})"/>
-      <path d="M6.5 20.5h51" stroke="#fff" stroke-opacity=".75" stroke-width="1.2" stroke-linecap="round"/>
-    </svg>`, l, 64, "text-white drop-shadow-[0_1px_2px_rgb(0_0_0/0.45)]", "", sz);
-  };
-  const npNoteSvg = (l: Look = {}, sz = NP_BIG) => {
-    const k = ++npSeq, c = l.color;
-    return npBadge(`<svg viewBox="0 0 64 64" class="${sz[0]} shrink-0" aria-hidden="true">
-      <defs>
-        <linearGradient id="npn${k}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e7e5e4"/></linearGradient>
-        <linearGradient id="npc${k}" x1="0" y1="0" x2="1" y2="1">${npStop("0", "#fde68a", c, "white", 50)}${npStop("1", "#f59e0b", c, "black", 90)}</linearGradient>
-      </defs>
-      <path d="M14 4h26l12 12v42a3 3 0 0 1-3 3H14a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z" fill="url(#npn${k})" stroke="#d6d3d1" stroke-width=".8"/>
-      <rect x="11.4" y="4.4" width="28" height="7" rx="2.6" fill="${c ?? "#fbbf24"}" opacity=".9"/>
-      <path d="M40 4v9a3 3 0 0 0 3 3h9Z" fill="url(#npc${k})"/>
-      ${l.icon ? "" : `<path d="M18 24h22M18 30h26M18 36h20M18 42h26M18 48h14" stroke="#a8a29e" stroke-width="2" stroke-linecap="round"/>`}
-    </svg>`, l, 58, "", c ?? "#d97706", sz);
-  };
-  const npDraw = () => {
-    notes.sort((a, b) => b.t - a.t);
-    const dirs = npDir ? [] : npDirs;
-    const here = notes.map((n, i) => [n, i] as const).filter(([n]) => (n.folder ?? null) === npDir);
-    npList.innerHTML = dirs.length || here.length
-      ? dirs.map((d) => {
-          const k = notes.filter((n) => n.folder === d).length;
-          return `<button data-dir="${esc(d)}" title="${esc(d)} · ${k} notes" class="flex flex-col items-center gap-1 rounded-xl border border-transparent p-2 text-center transition hover:border-amber-500/40 hover:bg-amber-500/10 focus-visible:border-amber-500/60 focus-visible:outline-none">
-            ${npFolderSvg(k, npLook(d))}
-            <span class="line-clamp-2 w-full break-words text-xs">${esc(d)}</span></button>`;
-        }).join("") +
-        here.map(([n, i]) => `<button data-n="${i}" class="flex flex-col items-center gap-1 rounded-xl border border-transparent p-2 text-center transition hover:border-amber-500/40 hover:bg-amber-500/10 focus-visible:border-amber-500/60 focus-visible:outline-none">
-            ${npNoteSvg(npLook(n))}
-            <span class="line-clamp-2 w-full break-words text-xs">${esc(n.name)}</span></button>`).join("")
-      : `<p class="col-span-full grid h-60 place-items-center text-sm text-zinc-500">${npDir ? "Empty folder. Press New to add a note here." : "No notes yet. Press New or right-click → New note."}</p>`;
-    npSideDraw(); // names/moves/deletes show in the sidebar too
-  };
-  const npNew = async () => {
-    const ask = await npAskMeta();
-    if (!ask) return;
-    const { name, ...meta } = ask, folder = npDir ?? undefined;
-    const n: Note = { id: 0, name: npUnique(name, folder), text: "", t: Date.now(), folder };
-    n.id = await npWrite(n);
-    await npSetMeta(n.id, { ...meta, font: localStorage.notepadFont ?? NP_FONTS[0][0] });
-    notes.push(n);
-    npShow(n, true); // a new note opens ready to type
-  };
-  const npOpenDir = (d: string | null) => ((npDir = d), npShow(null));
-  const npNewDir = async () => {
-    const raw = await inputBox("New folder", "Notepad", "Create", "folder", "Folder name");
-    const name = raw && npClean(raw);
-    if (!name || npDirs.some((x) => x.toLowerCase() === name.toLowerCase())) return;
-    await np("np_mkdir", { folder: name });
-    npDirs.push(name);
-    npDirs.sort((a, b) => a.localeCompare(b));
-    npDraw();
-    npInfo();
-  };
-  const npRenameDir = async (d: string) => {
-    const ask = inputBox("Rename folder", d, "Rename", "folder", "Folder name");
-    $<HTMLInputElement>("#confirm-input").value = d;
-    $<HTMLButtonElement>("#confirm-ok").disabled = false;
-    const raw = await ask;
-    const name = raw && npClean(raw);
-    if (!name || name === d || npDirs.some((x) => x !== d && x.toLowerCase() === name.toLowerCase())) return;
-    await np("np_move", { folder: d, name: null, toFolder: name, toName: null });
-    npDirs = npDirs.map((x) => (x === d ? name : x));
-    notes.forEach((n) => n.folder === d && (n.folder = name));
-    npPins = npPins.map((p) => (p === `d:${d}` ? `d:${name}` : p));
-    npSaveSide();
-    if (npLooks[`d:${d}`]) (npLooks[`d:${name}`] = npLooks[`d:${d}`]), npSetLook(`d:${d}`, { color: "", icon: "" }); // look follows the rename
-    npDraw();
-  };
-  // move and/or rename a note's file; the name gets " (2)" if the target folder already has it
-  const npMove = async (n: Note, folder: string | undefined, name = n.name) => {
-    const to = npUnique(name, folder, n);
-    await np("np_move", { folder: n.folder ?? "", name: n.name, toFolder: folder ?? "", toName: to });
-    n.folder = folder;
-    n.name = to;
-  };
-  // one "Move to…" item (a folder list per note would run off screen with many folders): type a folder, the datalist suggests
-  const npMoveTo = async (n: Note) => {
-    const i = $<HTMLInputElement>("#confirm-input"), dl = Object.assign(document.createElement("datalist"), { id: "np-dirlist" });
-    dl.append(...npDirs.filter((d) => d !== n.folder).map((d) => Object.assign(document.createElement("option"), { value: d })));
-    document.body.append(dl);
-    const ask = inputBox("Move to folder", n.name, "Move", "folder", "Folder name");
-    i.setAttribute("list", dl.id);
-    const raw = await ask;
-    i.removeAttribute("list");
-    dl.remove();
-    const d = raw && npDirs.find((x) => x.toLowerCase() === raw.trim().toLowerCase());
-    if (!raw) return;
-    if (!d) return npErr(`No folder named "${raw}"`);
-    if (d !== n.folder) await npMove(n, d), npDraw(), npInfo();
-  };
-  const npMoveItems = (n: Note): MenuItem[] => [
-    ...(npDirs.some((d) => d !== n.folder) ? [["Move to…", "folder", () => npMoveTo(n)] as MenuItem] : []),
-    ...(n.folder ? [[`Move out of ${n.folder}`, "folder", async () => (await npMove(n, undefined), npDraw(), npInfo())] as MenuItem] : []),
-  ];
-  const npRename = async (n: Note) => {
-    const ask = inputBox("Rename note", n.name, "Rename", "file", "Note name");
-    $<HTMLInputElement>("#confirm-input").value = n.name; // start from the current name
-    $<HTMLButtonElement>("#confirm-ok").disabled = false;
-    const name = await ask;
-    if (name && name !== n.name) await npMove(n, n.folder, name), npDraw();
-  };
-  const npEdited = () => {
-    if (!npOpen) return;
-    npOpen.text = npEd.get();
-    npOpen.t = Date.now();
-    npInfo();
-    npWrite(npOpen).catch(() => {}); // ponytail: a write per keystroke (small files, ordered by Tauri); debounce if notes get huge
-  };
-  // hover a note → the top of its page (real paper, font and Markdown, scaled down) below-right of it;
-  // shown only once its pictures have loaded, so it never pops in half-drawn
-  const npPeek = $("#np-peek");
-  let npPeekT = 0, npPeekSeq = 0; // seq: a newer hover (or leaving) cancels a preview still loading
-  const npPeekHide = () => (clearTimeout(npPeekT), npPeekSeq++, npPeek.classList.add("hidden"), delete npPeek.dataset.n);
-  npList.onmouseover = (e) => {
-    const b = (e.target as Element).closest<HTMLElement>("[data-n]");
-    if (!b) return npPeekHide();
-    if (npPeek.dataset.n === b.dataset.n) return; // already showing / loading this one
-    npPeekHide();
-    npPeek.dataset.n = b.dataset.n;
-    const seq = npPeekSeq;
-    npPeekT = setTimeout(async () => {
-      const n = notes[+b.dataset.n!];
-      if (!n) return;
-      const m = npMetaOf(n);
-      const page = Object.assign(document.createElement("div"), { className: "np-paper np-ink np-peek-page" });
-      Object.assign(page.dataset, { paper: m.paper, orient: m.orient });
-      page.style.fontFamily = (NP_FONTS.find((x) => x[0] === m.font) ?? NP_FONTS[0])[2];
-      // drawn like the editor (and Export PDF): a row per line, pictures loaded before it shows
-      const rows = n.text.trim() ? await renderLines(n.text, npImgSrc, npPageW(m)) : [Object.assign(document.createElement("div"), { className: "mdl-row", textContent: "Empty note", style: "color:#a1a1aa" })];
-      page.append(...rows);
-      if (seq !== npPeekSeq) return; // moved on meanwhile
-      const clip = Object.assign(document.createElement("div"), { className: "np-peek-clip" });
-      clip.append(page);
-      npPeek.replaceChildren(clip);
-      // fit the page's width to the preview (portrait or landscape), then place it below-right of the icon, on screen
-      npPeek.classList.remove("hidden");
-      page.style.zoom = String(clip.clientWidth / page.offsetWidth);
-      const r = b.getBoundingClientRect(), p = npPeek.getBoundingClientRect();
-      npPeek.style.left = `${Math.max(8, Math.min(r.right - 16, innerWidth - p.width - 8))}px`;
-      npPeek.style.top = `${r.bottom + 8 + p.height > innerHeight - 8 ? Math.max(8, r.top - p.height - 8) : r.bottom + 8}px`;
-    }, 300);
-  };
-  npList.onmouseleave = npPeekHide;
-  npList.addEventListener("scroll", npPeekHide);
-  npList.addEventListener("mousedown", npPeekHide);
-  npList.onclick = (e) => {
-    const t = e.target as Element, b = t.closest<HTMLElement>("[data-n]"), d = t.closest<HTMLElement>("[data-dir]");
-    if (b) npShow(notes[+b.dataset.n!]);
-    else if (d) npOpenDir(d.dataset.dir!);
-  };
-  npList.oncontextmenu = (e) => {
-    const t = e.target as Element, b = t.closest<HTMLElement>("[data-n]"), d = t.closest<HTMLElement>("[data-dir]")?.dataset.dir;
-    const n = b && notes[+b.dataset.n!];
-    const blank: MenuItem[] = [["New note", "plus", npNew], ...(npDir ? [] : [["New folder", "folder", npNewDir] as MenuItem])];
-    contextMenu(e, n
-      ? [
-          ["Open", "file", () => npShow(n)],
-          npPinItem(n),
-          ["Rename…", "pencil", () => npRename(n)],
-          ...npLookItems(n, e),
-          ...npMoveItems(n),
-          ["New note", "plus", npNew],
-          ["Delete", "trash", async () => {
-            if (!(await confirmBox("Delete note?", n.name, "Delete"))) return;
-            await np("np_remove", { folder: n.folder ?? "", name: n.name });
-            notes = notes.filter((x) => x !== n);
-            npForget(n.id);
-            npShow(null);
-          }],
-        ]
-      : d
-        ? [
-            ["Open", "folder", () => npOpenDir(d)],
-            npPinItem(d),
-            ["Rename…", "pencil", () => npRenameDir(d)],
-            ...npLookItems(d, e),
-            ["Delete folder", "trash", async () => {
-              const k = notes.filter((n) => n.folder === d).length;
-              if (!(await confirmBox("Delete folder?", `${d}${k ? ` (its ${k} notes move to the top level)` : ""}`, "Delete"))) return;
-              try {
-                for (const n of notes.filter((n) => n.folder === d)) await npMove(n, undefined); // keep the notes, just unfile them
-                await np("np_remove", { folder: d, name: null }); // only removes an empty folder
-                npDirs = npDirs.filter((x) => x !== d);
-                npDraw();
-                npInfo();
-              } catch { npDraw(); } // np() already showed the error
-            }],
-          ]
-        : blank);
-  };
-  // Zoom: one level for all notes (−/+, Ctrl + wheel, click the % to reset), remembered per machine
-  let npZoom = 1;
-  const npSetZoom = (z: number) => {
-    npZoom = Math.min(3, Math.max(0.3, Math.round(z * 10) / 10));
-    npText.style.zoom = String(npZoom);
-    $("#np-zoom").textContent = `${Math.round(npZoom * 100)}%`;
-    localStorage.notepadZoom = npZoom;
-  };
-  npSetZoom(+localStorage.notepadZoom || 1);
-
-  // Export PDF: ask where to save, lay the note out on A4 sheets exactly as the editor draws it (mdlines.ts:
-  // a row per line, same paper / font / pictures), then Rust has WebView2 render those sheets into the file (np_pdf).
-  // ponytail: a row never splits across two sheets (a tall picture or code block moves whole to the next one)
-  const npPageW = (m: NpMeta) => (m.orient === "landscape" ? 978 : 650); // text width inside the 72px margins
-  $("#np-pdf").onclick = async () => {
-    if (!npOpen) return;
-    npTools(false);
-    const note = npOpen, m = npMetaOf(note), font = (NP_FONTS.find((x) => x[0] === m.font) ?? NP_FONTS[0])[2];
-    const path = await saveDialog({ title: "Export PDF", defaultPath: `${note.name}.pdf`, filters: [{ name: "PDF", extensions: ["pdf"] }] });
-    if (!path) return;
-    const btn = $<HTMLButtonElement>("#np-pdf");
-    btn.disabled = true;
-    $("#np-meta").textContent = "Exporting PDF…";
-    const out = Object.assign(document.createElement("div"), { id: "np-print" });
-    const size = Object.assign(document.createElement("style"), { textContent: `@page { size: A4 ${m.orient}; margin: 0; }` });
-    try {
-      const rows = await renderLines(npEd.get(), npImgSrc, npPageW(m));
-      document.body.append(out); // laid out (off screen) so heights can be measured
-      paginate(rows, () => {
-        const s = Object.assign(document.createElement("div"), { className: "np-paper np-ink np-sheet" });
-        Object.assign(s.dataset, { paper: m.paper, orient: m.orient });
-        s.style.fontFamily = font;
-        return out.appendChild(s);
-      });
-      document.head.append(size);
-      await invoke("np_pdf", { path, landscape: m.orient === "landscape" });
-      $("#np-meta").textContent = `PDF saved · ${path}`;
-      revealItemInDir(path).catch(() => {}); // show it in Explorer
-    } catch (e) {
-      npErr(e);
-    } finally {
-      out.remove();
-      size.remove();
-      btn.disabled = false;
-    }
-  };
-  $("#np-zin").onclick = () => npSetZoom(npZoom + 0.1);
-  $("#np-zout").onclick = () => npSetZoom(npZoom - 0.1);
-  $("#np-zoom").onclick = () => npSetZoom(1);
-  // tools dropdown: the button opens it; a click outside or Esc closes it
-  const npToolsBtn = $("#np-tools-btn"), npToolsMenu = $("#np-tools-menu");
-  const npTools = (open: boolean) => (npToolsMenu.classList.toggle("hidden", !open), npToolsBtn.setAttribute("aria-expanded", String(open)));
-  npToolsBtn.onclick = () => npTools(npToolsMenu.classList.contains("hidden"));
-  addEventListener("mousedown", (e) => $("#np-tools").contains(e.target as Node) || npTools(false));
-  addEventListener("keydown", (e) => e.key === "Escape" && npTools(false));
-  // Images: pictures (default) or their ![](...) Markdown, for every note; remembered per machine
-  const npImgMode = (src: boolean) => {
-    npEd.imageSource(src);
-    try { localStorage.notepadImgSource = src ? "1" : ""; } catch {}
-    $("#np-imgmode").querySelectorAll<HTMLElement>("[data-img]").forEach((b) => {
-      const on = (b.dataset.img === "src") === src;
-      b.classList.toggle("bg-amber-500", on);
-      b.classList.toggle("text-black", on);
-    });
-  };
-  $("#np-imgmode").onclick = (e) => {
-    const b = (e.target as Element).closest<HTMLElement>("[data-img]");
-    if (b) npImgMode(b.dataset.img === "src");
-  };
-  npImgMode(localStorage.notepadImgSource === "1");
-  $("#np-desk").addEventListener("wheel", (e) => {
-    if (!e.ctrlKey) return;
-    e.preventDefault(); // instead of zooming the whole window
-    npSetZoom(npZoom + (e.deltaY < 0 ? 0.1 : -0.1));
-  }, { passive: false });
-
-  $("#np-new").onclick = npNew;
-  $("#np-newdir").onclick = npNewDir;
-  $("[data-notepad]").onclick = () => ((npDir = null), npShow(null), npPage.classList.replace("hidden", "flex"));
-  // Back: note → its list, folder → top level, top level → main display
-  $("#np-close").onclick = () => (npOpen ? npShow(null) : npDir ? npOpenDir(null) : npPage.classList.replace("flex", "hidden"));
+  const notepad = await initNotepad(db, showWhere);
 
   // BaseCurves app (Navicat-style): toolbar · connection tree · Objects / table Data / Query views.
   const bc = $("#bc");
@@ -2365,7 +1504,7 @@ async function app() {
     const editable = (c: string) => !!edit?.cols.has(c); // only columns traced back to a keyed table (expressions, ambiguous names stay read-only)
     const cell = (r: Row, c: string) => r[c] === null
       ? editable(c) ? `<td class="border-b border-r border-zinc-800/70 p-0"><input data-c="${esc(c)}" placeholder="NULL" class="${IN} placeholder:italic placeholder:text-zinc-600" /></td>`
-        : `<td class="${TD} italic text-zinc-600">NULL</td>`
+        : `<td class="${TD} italic text-zinc-500">NULL</td>`
       : editable(c) ? `<td class="border-b border-r border-zinc-800/70 p-0"><input data-c="${esc(c)}" value="${esc(fmt(r[c]))}" title="${esc(fmt(r[c]))}" class="${IN} text-ellipsis" /></td>`
       : `<td class="${TD}" title="${esc(fmt(r[c]))}">${esc(fmt(r[c]))}</td>`;
     gridRows.set(el, rows);
@@ -2375,9 +1514,9 @@ async function app() {
     el.innerHTML = rows.length
       ? `<table class="border-collapse" style="table-layout:fixed;width:${40 + ws.reduce((a, b) => a + b, 0)}px"><colgroup><col style="width:40px">${ws.map((w) => `<col style="width:${w}px">`).join("")}</colgroup><thead><tr><th class="${TH} text-right">#</th>${cols.map(th).join("")}</tr></thead><tbody>${rows
           .map((r, i) => `<tr data-i="${i}" class="group odd:bg-zinc-900/40 hover:bg-zinc-800/60">
-            <td class="border-b border-r border-zinc-800/70 px-1 text-right font-mono text-[11px] text-zinc-600">${from + i + 1}</td>${cols.map((c) => cell(r, c)).join("")}</tr>`)
+            <td class="border-b border-r border-zinc-800/70 px-1 text-right font-mono text-[11px] text-zinc-500">${from + i + 1}</td>${cols.map((c) => cell(r, c)).join("")}</tr>`)
           .join("")}</tbody></table>`
-      : `<p class="py-10 text-center text-sm text-zinc-600">No rows</p>`;
+      : `<p class="py-10 text-center text-sm text-zinc-500">No rows</p>`;
   };
   /** Set column `c` (header cell `h`) of a grid to `w` px; the table's own width follows so nothing else shifts. */
   const setColW = (h: HTMLElement, w: number) => {
@@ -2423,7 +1562,7 @@ async function app() {
       return ts.map((o) => row(lvl, `data-t="${esc(o.name)}" data-in="${id}" title="${esc(o.name)}"`,
         `<span class="w-3"></span><span class="${o.type === "view" ? "text-sky-400" : "text-emerald-400"}">${icon(o.type === "view" ? "grid" : "table", "h-3.5 w-3.5")}</span><span class="truncate">${esc(o.name)}</span>`,
         id === bcCid && o.name === bcTable ? SEL : "")).join("")
-        || `<p style="padding-left:${1.5 + lvl}rem" class="py-1 text-xs text-zinc-600">${f ? "No match" : "No tables"}</p>`;
+        || `<p style="padding-left:${1.5 + lvl}rem" class="py-1 text-xs text-zinc-500">${f ? "No match" : "No tables"}</p>`;
     };
     $("#bc-tree").innerHTML = dbConns.map((c) => {
       const s = sess(c.id), cur = bcOn && c.id === bcCid, open = !!s && !s.collapsed, k = kindOf(c);
@@ -2622,7 +1761,7 @@ async function app() {
           `<tr data-o="${esc(o.name)}" title="Double-click to open" class="cursor-default select-none hover:bg-zinc-800/60 ${o.name === bcSel ? "!bg-amber-500/15" : ""}">${cols.map((c, i) =>
             i === 0 ? `<td class="${TD} font-sans"><span class="flex items-center gap-2"><span class="${o.type === "view" ? "text-sky-400" : "text-emerald-400"}">${icon(o.type === "view" ? "grid" : "table", "h-4 w-4")}</span>${esc(o.name)}</span></td>`
             : `<td class="${TD} text-zinc-400">${esc(fmt(o[c]))}</td>`).join("")}</tr>`).join("")}</tbody></table>`
-      : `<p class="py-16 text-center text-sm text-zinc-600">${bcOn ? (f ? "No match" : "No tables in this database") : "Pick a connection on the left, or create one with Connection"}</p>`;
+      : `<p class="py-16 text-center text-sm text-zinc-500">${bcOn ? (f ? "No match" : "No tables in this database") : "Pick a connection on the left, or create one with Connection"}</p>`;
     for (const id of ["#bc-o-open", "#bc-o-design", "#bc-o-trunc", "#bc-o-drop", "#bc-o-csv"]) $<HTMLButtonElement>(id).disabled = !bcSel;
     $<HTMLButtonElement>("#bc-o-new").disabled = !bcOn;
   };
@@ -2677,7 +1816,7 @@ async function app() {
     <select data-f="kind" class="${CELL} text-zinc-300">${Object.entries(KINDS).map(([k, [l]]) => `<option value="${k}" ${k === c.kind ? "selected" : ""} class="bg-zinc-900">${l}</option>`).join("")}</select>
     <input data-f="nn" type="checkbox" ${c.nn ? "checked" : ""} class="${CHK}" /><input data-f="uq" type="checkbox" ${c.uniq ? "checked" : ""} class="${CHK}" /><input data-f="auto" type="checkbox" ${c.auto ? "checked" : ""} ${c.kind === "int" ? "" : "disabled"} class="${CHK}" />
     <input data-f="def" value="${esc(c.def ?? "")}" placeholder="—" spellcheck="false" class="${CELL} text-zinc-400 placeholder:text-zinc-700" />
-    <button type="button" data-del title="Remove column" class="grid place-items-center rounded p-0.5 text-zinc-600 hover:bg-zinc-800 hover:text-red-400">${icon("x", "h-3.5 w-3.5")}</button>${LINK}</div>`);
+    <button type="button" data-del title="Remove column" class="grid place-items-center rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-red-400">${icon("x", "h-3.5 w-3.5")}</button>${LINK}</div>`);
   const ORM: NtCol[] = [
     { name: "id", kind: "int", pk: true, nn: true, auto: true },
     { name: "created_at", kind: "time", nn: true, def: "now" },
@@ -3272,7 +2411,7 @@ async function app() {
   };
   const bcEr = async () => {
     const el = $("#bc-er");
-    if (!bcOn) return void (el.innerHTML = `<p class="py-16 text-center text-sm text-zinc-600">Connect to a database to see its tables and relations</p>`);
+    if (!bcOn) return void (el.innerHTML = `<p class="py-16 text-center text-sm text-zinc-500">Connect to a database to see its tables and relations</p>`);
     bcErDirty = false;
     loading(el, "Drawing diagram…");
     bcBusy(1);
@@ -3578,7 +2717,7 @@ async function app() {
     }
     clearInterval(timer);
     qInfo.textContent = info;
-    if (!shown) grid.innerHTML = `<p class="py-10 text-center text-sm text-zinc-600">${changed ? info : "No result"}</p>`;
+    if (!shown) grid.innerHTML = `<p class="py-10 text-center text-sm text-zinc-500">${changed ? info : "No result"}</p>`;
     runBtn.innerHTML = runHtml;
     runBtn.disabled = all.disabled = false;
     bcBusy(-1);
@@ -3704,7 +2843,7 @@ async function app() {
     if (qb.conn && !qbMatch()) return void ($("#bc-qb-list").innerHTML = `<p class="px-2 py-3 text-xs text-zinc-500">This builder uses <b class="text-zinc-300">${esc(qbConnName())}</b>. Press the amber “switch” button above, or pick a connection there to re-bind this builder.</p>`);
     const ts = [...qbSchema.keys()].filter((t) => t.toLowerCase().includes(f));
     $("#bc-qb-list").innerHTML = ts.map((t) => `<div data-qt="${esc(t)}" title="${esc(t)}" class="flex cursor-grab select-none items-center gap-1.5 rounded-md px-2 py-1 hover:bg-zinc-800"><span class="text-emerald-400">${icon("table", "h-3.5 w-3.5")}</span><span class="truncate">${esc(t)}</span></div>`).join("")
-      || `<p class="px-2 py-3 text-xs text-zinc-600">${bcOn ? "No tables" : "Connect to a database first"}</p>`;
+      || `<p class="px-2 py-3 text-xs text-zinc-500">${bcOn ? "No tables" : "Connect to a database first"}</p>`;
   };
   const qbAdd = (t: string, x?: number, y?: number) => {
     let a = t;
@@ -4031,7 +3170,7 @@ async function app() {
         <span class="text-zinc-500">${icon(ic, "h-3.5 w-3.5")}</span><h2 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">${title}</h2>
         <div class="ml-auto flex items-center gap-1.5 text-xs text-zinc-500">${right}</div></header>
       <div class="min-h-0 flex-1 overflow-auto" ${bodyAttr}>${body}</div></section>`;
-  const empty = (s: string) => `<p class="grid h-full min-h-16 place-items-center px-3 text-center text-xs text-zinc-600">${s}</p>`;
+  const empty = (s: string) => `<p class="grid h-full min-h-16 place-items-center px-3 text-center text-xs text-zinc-500">${s}</p>`;
 
   /** The dashboard: hero · [connections | activity | saved, quick start] · recent queries. */
   const bcMain = async () => {
@@ -4070,7 +3209,7 @@ async function app() {
           <div class="min-w-0 flex-1"><p class="truncate font-semibold text-zinc-100">${esc(c.name)}</p><p class="text-xs text-zinc-500">${KIND_LABEL[k]}</p></div>
           <span title="${busy ? "Connecting…" : on ? "Connected" : "Not connected"}" class="h-2.5 w-2.5 shrink-0 rounded-full ${dot}"></span></div>
         <div class="space-y-1 text-xs"><p class="truncate font-mono text-zinc-400" title="${esc(where)}">${esc(where) || "&nbsp;"}</p>
-          <p class="flex items-center gap-1.5 truncate ${via ? "text-sky-400/90" : "text-zinc-600"}">${icon("network", "h-3 w-3")} ${via ? `via ssh · ${esc(via)}` : "direct"}</p></div>
+          <p class="flex items-center gap-1.5 truncate ${via ? "text-sky-400/90" : "text-zinc-500"}">${icon("network", "h-3 w-3")} ${via ? `via ssh · ${esc(via)}` : "direct"}</p></div>
         <div class="opacity-80 group-hover:opacity-100">${spark(days.get(c.name) ?? Array(DAYS).fill(0), connColor(c.name))}</div>
         <div class="flex items-center gap-2 text-xs text-zinc-500">
           <span class="truncate">${tables !== undefined ? `${tables} tables · ` : ""}${t ? `${t.n} queries` : "no queries yet"}</span>
@@ -4093,7 +3232,7 @@ async function app() {
       const segs = [...days].filter(([, v]) => v[i]).map(([c, v]) => `<div title="${esc(c)}: ${v[i]}" class="w-full shrink-0 first:rounded-b-sm last:rounded-t-sm" style="height:${(v[i] / max) * 100}%;background:${connColor(c)}"></div>`).join("");
       return `<div title="${d.getDate()}/${d.getMonth() + 1} · ${n} queries" class="flex min-w-0 flex-1 flex-col items-center gap-1">
         <div class="flex w-full min-h-0 flex-1 flex-col-reverse rounded-sm bg-zinc-800/30">${segs}</div>
-        <span class="text-[10px] tabular-nums ${i === DAYS - 1 ? "font-semibold text-amber-400" : "text-zinc-600"}">${d.getDate()}</span></div>`;
+        <span class="text-[10px] tabular-nums ${i === DAYS - 1 ? "font-semibold text-amber-400" : "text-zinc-500"}">${d.getDate()}</span></div>`;
     }).join("");
     const legend = [...days.keys()].map((c) => `<span class="flex items-center gap-1.5"><span class="h-2 w-2 rounded-sm" style="background:${connColor(c)}"></span>${esc(c || "—")}</span>`).join("");
     const activity = recent.length
@@ -4103,12 +3242,12 @@ async function app() {
     const ROW = "flex cursor-pointer select-none items-center gap-2 py-1 pr-3 hover:bg-zinc-800/60";
     const query = (s: Saved, lvl: number) => `<div data-s="${s.id}" style="padding-left:${0.75 + lvl * 1.25}rem" class="${ROW}" title="${esc(s.sql)}">
         <span class="w-3 shrink-0"></span><span class="shrink-0 text-sky-400">${icon("file", "h-3.5 w-3.5")}</span>
-        <span class="min-w-0 flex-1 truncate text-zinc-200">${esc(s.name)}</span><span class="shrink-0 text-xs text-zinc-600">${when(s.at)}</span></div>`;
+        <span class="min-w-0 flex-1 truncate text-zinc-200">${esc(s.name)}</span><span class="shrink-0 text-xs text-zinc-500">${when(s.at)}</span></div>`;
     const saved = bcFolders.map((f) => {
       const qs = bcSaved.filter((s) => s.folder === f.id), open = !bcShutF.has(f.id);
       return `<div data-f="${f.id}" class="${ROW} pl-3">${caret(open)}<span class="shrink-0 text-amber-400">${icon("folder", "h-3.5 w-3.5")}</span>
-          <span class="truncate font-medium text-zinc-200">${esc(f.name)}</span><span class="text-xs text-zinc-600">${qs.length}</span></div>
-        ${open ? qs.map((s) => query(s, 1)).join("") || `<p class="py-1 pl-12 text-xs text-zinc-600">Empty — right-click a query › Move to ${esc(f.name)}</p>` : ""}`;
+          <span class="truncate font-medium text-zinc-200">${esc(f.name)}</span><span class="text-xs text-zinc-500">${qs.length}</span></div>
+        ${open ? qs.map((s) => query(s, 1)).join("") || `<p class="py-1 pl-12 text-xs text-zinc-500">Empty — right-click a query › Move to ${esc(f.name)}</p>` : ""}`;
     }).join("") + bcSaved.filter((s) => s.folder === null).map((s) => query(s, 0)).join("");
 
     const rangeBtn = (v: string, label: string) => `<button data-range="${v}" class="rounded-md px-2 py-0.5 hover:bg-zinc-800 hover:text-zinc-200 [&.on]:bg-amber-500/15 [&.on]:text-amber-400">${label}</button>`;
@@ -4277,7 +3416,7 @@ async function app() {
       },
     },
     calendar: { name: "Calendar", art: "calendar", detail: () => "Notes by day", kill: () => calPage.classList.replace("flex", "hidden") },
-    notepad: { name: "Notepad", art: "notepad", detail: () => (npOpen ? `Editing ${npOpen.name}` : `${notes.length} notes`), kill: () => npPage.classList.replace("flex", "hidden") },
+    notepad: { name: "Notepad", art: "notepad", detail: notepad.detail, kill: notepad.hide },
     post: {
       name: "Sun Post", art: "post", detail: () => (postRes.body ? "Holding last response" : "Idle"),
       kill: () => ((postRes = { body: "", heads: "" }), drawPostOut(), postPage.classList.replace("flex", "hidden")),
@@ -4303,7 +3442,7 @@ async function app() {
     const s = screenNow();
     if (s === "home") return "/";
     if (s === "devops") return tabs.find((t) => t.key === activeKey)?.where ?? "/devops";
-    if (s === "notepad") return ["/notepad", npOpen?.folder ?? npDir, npOpen?.name].filter(Boolean).join("/");
+    if (s === "notepad") return notepad.where();
     if (s === "calendar") return `/calendar/${calKey(calSel)}`;
     if (s === "basecurves") {
       const c = bcConn();
@@ -4541,7 +3680,7 @@ function renderList() {
           </button>
         </div>`;
       }).join("")
-    : `<p class="px-3 py-6 text-center text-xs text-zinc-600">${conns.length ? "No match" : "No servers yet"}</p>`;
+    : `<p class="px-3 py-6 text-center text-xs text-zinc-500">${conns.length ? "No match" : "No servers yet"}</p>`;
 
   $("#list").querySelectorAll<HTMLElement>("[data-sico]").forEach((b) => (b.onclick = async () => {
     const id = +b.dataset.sico!, k = await pickIcon();
@@ -4587,7 +3726,7 @@ function openTab(c: Conn) {
   const pane = document.createElement("div");
   pane.className = "absolute inset-0";
   $("#stage").append(pane);
-  const tab: Tab = { key: ++tabSeq, sid: 0, conn: c, pane, status: "connecting", close: () => {}, where: "" };
+  const tab: Tab = { key: ++tabSeq, sid: 0, conn: c, pane, status: "connecting", close: () => {}, where: "", unsaved: () => [] };
   tabs.push(tab);
   activeKey = tab.key;
   connect(tab);
@@ -4778,6 +3917,7 @@ function connect(tab: Tab, attempt = 1, lastErr = "") {
   };
   const openFiles = filesPage(sid, c.id, q('[data-view="files"]'));
   const openCron = cronPage(sid, q('[data-view="cron"]'), () => view("term"));
+  tab.unsaved = () => [...openFiles.unsaved(), ...openCron.unsaved()];
   const view = (v: View) => {
     tab.pane.querySelectorAll<HTMLElement>("[data-view]").forEach((el) => {
       el.classList.toggle("hidden", el.dataset.view !== v);
@@ -4944,1079 +4084,6 @@ async function runSetup(sid: number, log: (level: LogLevel, text: string) => voi
   }
 }
 
-// ---------- cron page (edit the user's crontab, written only on Save) ----------
-
-/** Wires the Cron page of one machine; returns a function to call each time the page is shown. */
-function cronPage(sid: number, root: HTMLElement, openTerm: () => void) {
-  const q = <T extends HTMLElement = HTMLElement>(sel: string) => root.querySelector<T>(sel)!;
-  const list = q("[data-clist]");
-  const save = q<HTMLButtonElement>("[data-csave]");
-  const msg = (t: string, err = false) => {
-    q("[data-cmsg]").textContent = t;
-    q("[data-cmsg]").classList.toggle("text-red-400", err);
-  };
-  type Job = Extract<CronLine, { job: true }>;
-  let lines: CronLine[] = [];
-  let loaded = false;
-  const dirty = (d = true) => (save.disabled = !d);
-
-  function render() {
-    const jobs = lines.filter((l): l is Job => l.job);
-    list.innerHTML = jobs.length
-      ? jobs.map((j, i) => `
-        <div data-i="${i}" class="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2">
-          <label title="Enabled" class="shrink-0 cursor-pointer">
-            <input type="checkbox" data-on ${j.on ? "checked" : ""} class="peer sr-only" />
-            <span class="relative block h-5 w-9 rounded-full bg-zinc-700 transition-colors peer-checked:bg-amber-500 peer-focus-visible:ring-2 peer-focus-visible:ring-amber-500/50 after:absolute after:left-0.5 after:top-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-4"></span>
-          </label>
-          <input data-sched value="${esc(j.sched)}" list="cron-presets-${sid}" spellcheck="false" placeholder="* * * * *" aria-label="Schedule" class="w-44 shrink-0 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-sm outline-none focus:border-amber-500 [&.bad]:border-red-500" />
-          <input data-cmd value="${esc(j.cmd)}" spellcheck="false" placeholder="command" aria-label="Command" class="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-sm outline-none focus:border-amber-500" />
-          <button data-run title="Open Terminal in this job's folder" class="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">${icon("terminal")}</button>
-          <button data-rm title="Delete job" class="rounded p-1.5 text-zinc-500 hover:bg-red-500/10 hover:text-red-400">${icon("trash")}</button>
-        </div>`).join("")
-      : `<p class="px-3 py-6 text-center text-xs text-zinc-600">No cron jobs yet</p>`;
-    list.querySelectorAll<HTMLElement>("[data-i]").forEach((row) => {
-      const j = jobs[+row.dataset.i!];
-      const s = row.querySelector<HTMLInputElement>("[data-sched]")!;
-      const check = () => s.classList.toggle("bad", !validSched(s.value));
-      check();
-      row.querySelector<HTMLInputElement>("[data-on]")!.onchange = (e) => ((j.on = (e.target as HTMLInputElement).checked), dirty());
-      s.oninput = () => ((j.sched = s.value), check(), dirty());
-      row.querySelector<HTMLInputElement>("[data-cmd]")!.oninput = (e) => ((j.cmd = (e.target as HTMLInputElement).value), dirty());
-      row.querySelector<HTMLElement>("[data-rm]")!.onclick = () => ((lines = lines.filter((l) => l !== j)), render(), dirty());
-      row.querySelector<HTMLElement>("[data-run]")!.onclick = () => {
-        openTerm();
-        const cd = cdLine(j.cmd);
-        if (cd) invoke("term_write", { sid, data: `${cd}\r` }).catch(() => {});
-      };
-    });
-  }
-
-  async function load() {
-    msg("Loading…");
-    try {
-      const r = await invoke<ExecOut>("remote_exec", { sid, command: CRON_READ });
-      if (r.code) throw r.out.trim() || `exit ${r.code}`;
-      lines = parseCrontab(r.out);
-      loaded = true;
-      msg("");
-      dirty(false);
-      render();
-    } catch (err) {
-      msg(String(err), true);
-    }
-  }
-
-  q("[data-cadd]").onclick = () => {
-    lines.push({ job: true, on: true, sched: "0 3 * * *", cmd: "" });
-    render();
-    dirty();
-    list.querySelector<HTMLInputElement>("[data-i]:last-child [data-cmd]")?.focus();
-  };
-  q("[data-crefresh]").onclick = load;
-  save.onclick = async () => {
-    const jobs = lines.filter((l): l is Job => l.job);
-    if (jobs.some((j) => !validSched(j.sched))) return msg("Fix the red schedules first", true);
-    if (jobs.some((j) => !j.cmd.trim())) return msg("Every job needs a command", true);
-    save.disabled = true;
-    msg("Saving…");
-    try {
-      const r = await invoke<ExecOut>("remote_exec", { sid, command: CRON_WRITE, stdin: serializeCrontab(lines) });
-      if (r.code) throw r.out.trim() || `exit ${r.code}`; // crontab rejects bad syntax and keeps the old one
-      msg("Saved");
-    } catch (err) {
-      msg(`Save failed: ${err}`, true);
-      dirty();
-    }
-  };
-  return () => loaded || load();
-}
-
-// ---------- files page (browse + edit, saved only on Save) ----------
-
-/** Wires the Files page of one machine; returns a function to call each time the page is shown. */
-function filesPage(sid: number, connId: number, root: HTMLElement) {
-  const q = <T extends HTMLElement = HTMLElement>(sel: string) => root.querySelector<T>(sel)!;
-  const list = q("[data-flist]");
-  const input = q<HTMLInputElement>("[data-path]");
-  let cur = "~";
-  let opened = false;
-  let last: Entry[] = [];
-  const hiddenBox = q<HTMLInputElement>("[data-fhidden]");
-  hiddenBox.checked = localStorage.showHidden === "1"; // default: hide dotfiles
-  hiddenBox.onchange = () => ((localStorage.showHidden = hiddenBox.checked ? "1" : "0"), render(last));
-  const run = (command: string) => invoke<ExecOut>("remote_exec", { sid, command });
-  const fail = (m: string) => list.insertAdjacentHTML("afterbegin", `<p class="px-3 py-2 font-mono text-xs text-red-400">${esc(m)}</p>`);
-  const showPrev = (show: boolean) => {
-    q("[data-fprev]").classList.toggle("hidden", !show);
-    q("[data-fprev]").classList.toggle("flex", show);
-  };
-
-  async function go(path: string) {
-    list.innerHTML = `<p class="px-3 py-2 text-xs text-zinc-500">Loading…</p>`;
-    try {
-      const r = await run(listScript(path));
-      if (!r.out.startsWith("/")) throw r.out.trim() || `exit ${r.code}`; // cd failed (missing / no permission)
-      const { path: abs, entries } = parseListing(r.out);
-      cur = abs;
-      input.value = abs;
-      render(entries);
-    } catch (err) {
-      input.value = cur;
-      list.innerHTML = `<p class="px-3 py-2 font-mono text-xs text-red-400">${esc(err)}</p>`;
-    }
-  }
-
-  function render(all: Entry[]) {
-    last = all;
-    const entries = hiddenBox.checked ? all : all.filter((e) => !e.name.startsWith("."));
-    list.innerHTML = entries.length
-      ? `<div class="grid grid-cols-[1fr_6rem_9rem] px-3 pb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500"><span>Name</span><span class="text-right">Size</span><span class="text-right">Modified</span></div>` +
-        entries
-          .map((e, i) => `
-            <button data-fi="${i}" class="grid w-full grid-cols-[1fr_6rem_9rem] items-center rounded-lg px-3 py-1.5 text-left text-sm hover:bg-zinc-800">
-              <span class="flex min-w-0 items-center gap-3 ${e.name.startsWith(".") ? "opacity-60" : ""}">
-                ${appArt(e.dir ? "folder" : "file", "h-7 w-7 drop-shadow-[0_2px_2px_rgb(0_0_0/0.3)]", fileColor(e.name))}
-                <span class="truncate">${esc(e.name)}</span>
-              </span>
-              <span class="text-right font-mono text-xs text-zinc-500">${e.dir ? "" : fmtSize(e.size)}</span>
-              <span class="text-right font-mono text-xs text-zinc-500">${esc(e.mtime)}</span>
-            </button>`)
-          .join("")
-      : `<p class="px-3 py-6 text-center text-xs text-zinc-600">Empty folder</p>`;
-    list.querySelectorAll<HTMLElement>("[data-fi]").forEach((b) => {
-      const e = entries[+b.dataset.fi!];
-      b.onclick = () => (e.dir ? go(joinPath(cur, e.name)) : preview(e));
-      if (!e.dir) b.oncontextmenu = (ev) => contextMenu(ev, [["Download", "download", () => download(e)]]);
-    });
-  }
-
-  // ponytail: whole file pulled as base64 into memory; stream in chunks if multi-GB downloads matter
-  async function download(e: Entry) {
-    list.insertAdjacentHTML("afterbegin", `<p data-fdlmsg class="px-3 py-2 text-xs text-zinc-400">Downloading ${esc(e.name)} (${fmtSize(e.size)})…</p>`);
-    const r = await run(mediaScript(joinPath(cur, e.name))).catch((err) => ({ out: String(err), code: 1 }));
-    list.querySelector("[data-fdlmsg]")?.remove();
-    if (r.code) return void fail(`Download of ${e.name} failed: ${r.out.trim() || `exit ${r.code}`}`);
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([Uint8Array.from(atob(r.out.trim()), (c) => c.charCodeAt(0))]));
-    a.download = e.name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  }
-
-  // ---- editor: changes stay local until Save ----
-  const body = q("[data-fbody]");
-  const saveBtn = q<HTMLButtonElement>("[data-fsave]");
-  let file: { path: string; saved: string; eol: string } | null = null; // null = nothing editable open
-  const dirty = () => !!file && ed.get() !== file.saved;
-  const stat = (text: string, cls = "text-zinc-500") => {
-    const s = q("[data-fstat]");
-    s.textContent = s.title = text;
-    s.className = `max-w-[50%] truncate text-xs ${cls}`;
-  };
-  const onEdit = () => {
-    saveBtn.disabled = !dirty();
-    if (file) stat(dirty() ? "● Unsaved changes" : "", "text-amber-400");
-  };
-  const ed = createEditor(q("[data-fed]"), onEdit);
-  const media = q("[data-fmedia]");
-  let blobUrl = "";
-  const show = (which: "body" | "ed" | "media") => {
-    body.classList.toggle("hidden", which !== "body");
-    q("[data-fed]").classList.toggle("hidden", which !== "ed");
-    media.classList.toggle("hidden", which !== "media");
-    media.classList.toggle("grid", which === "media");
-    if (which !== "media") {
-      media.innerHTML = "";
-      if (blobUrl) URL.revokeObjectURL(blobUrl), (blobUrl = "");
-    }
-  };
-  const showEditor = (on: boolean) => show(on ? "ed" : "body");
-  /** Image / SVG (<img>, so SVG scripts never run) or PDF (webview's built-in viewer). */
-  async function showMedia(path: string, e: Entry, mime: string) {
-    if (e.size > MEDIA_MAX) return void (body.textContent = `Too large to preview (${fmtSize(e.size)} > ${fmtSize(MEDIA_MAX)}).`);
-    const r = await run(mediaScript(path));
-    if (r.code) throw r.out.trim() || `exit ${r.code}`;
-    if (q("[data-fname]").textContent !== path) return; // another file was opened meanwhile
-    show("media");
-    blobUrl = URL.createObjectURL(new Blob([Uint8Array.from(atob(r.out.trim()), (c) => c.charCodeAt(0))], { type: mime }));
-    media.innerHTML =
-      mime === "application/pdf"
-        ? `<iframe src="${blobUrl}" class="h-full w-full self-stretch justify-self-stretch border-0"></iframe>`
-        : `<img src="${blobUrl}" class="max-h-full max-w-full object-contain p-4" />`;
-    stat(fmtSize(e.size));
-  }
-  /** True when it's fine to drop what's in the editor. */
-  const canLeave = async () => !dirty() || confirmBox("Discard changes?", `${file!.path} has unsaved changes.`, "Discard");
-
-  async function preview(e: Entry) {
-    if (!(await canLeave())) return;
-    const path = joinPath(cur, e.name);
-    file = null;
-    onEdit();
-    stat("");
-    q("[data-fname]").textContent = path;
-    body.textContent = "Loading…";
-    showEditor(false);
-    showPrev(true);
-    q("[data-fextract]").classList.toggle("hidden", !isArchive(e.name));
-    try {
-      if (isArchive(e.name)) return void ((body.textContent = "Archive. Extract here unpacks it into a new folder next to it."), stat(fmtSize(e.size)));
-      const mime = mimeFor(e.name);
-      if (mime) return await showMedia(path, e, mime);
-      const r = await run(readScript(path));
-      if (r.code) throw r.out.trim() || `exit ${r.code}`;
-      if (/[\0�]/.test(r.out)) return void (body.textContent = "Binary file, no preview.");
-      const cut = e.size > PREVIEW_BYTES; // saving a partial read would truncate the file
-      ed.set(r.out, modeFor(e.name), cut);
-      if (cut) stat(`Read-only: first ${fmtSize(PREVIEW_BYTES)} of ${fmtSize(e.size)}`, "text-amber-400");
-      else file = { path, saved: ed.get(), eol: r.out.includes("\r\n") ? "\r\n" : "\n" };
-      showEditor(true);
-      ed.focus();
-    } catch (err) {
-      body.textContent = String(err);
-    }
-  }
-
-  async function save() {
-    if (!file || !dirty()) return;
-    const f = file;
-    const text = ed.get();
-    saveBtn.disabled = true;
-    stat("Saving…");
-    try {
-      const content = text.replace(/\n/g, f.eol);
-      let r = await invoke<ExecOut>("remote_exec", { sid, command: writeScript(f.path), stdin: content });
-      if (r.code && /permission denied/i.test(r.out)) {
-        // not ours (e.g. /etc): retry as root with the saved login password
-        const pw = await invoke<string>("get_secret", { id: connId });
-        if (!pw) throw "Permission denied; save the login password (edit button) to write as root via sudo";
-        stat("Saving with sudo…");
-        r = await invoke<ExecOut>("remote_exec", { sid, command: sudoWriteScript(f.path), stdin: `${pw}\n${content}` });
-      }
-      if (r.code) throw r.out.trim() || `exit ${r.code}`;
-      f.saved = text;
-      if (file !== f) return;
-      if (dirty()) onEdit(); // typed more while saving
-      else stat(`✓ Saved ${new Date().toLocaleTimeString([], { hour12: false })}`, "text-emerald-400");
-      go(cur); // size / modified time
-    } catch (err) {
-      if (file === f) {
-        saveBtn.disabled = false;
-        stat(`Save failed: ${err}`, "text-red-400");
-      }
-    }
-  }
-
-  saveBtn.onclick = save;
-  q("[data-fprev]").addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      save();
-    }
-  });
-  q("[data-up]").onclick = () => go(parentOf(cur));
-  q("[data-frefresh]").onclick = () => go(cur);
-  root.querySelectorAll<HTMLElement>("[data-fnew]").forEach((b) => {
-    const dir = b.dataset.fnew === "folder";
-    b.onclick = async () => {
-      const name = await inputBox(dir ? "New folder" : "New file", joinPath(cur, ""), "Create", dir ? "folder" : "file", dir ? "folder-name" : "filename.txt");
-      if (!name) return;
-      if (name.includes("/")) return void fail(`Name can't contain "/"`);
-      const path = joinPath(cur, name);
-      const r = await run(dir ? mkdirScript(path) : newFileScript(path)).catch((e) => ({ out: String(e), code: 1 }));
-      await go(cur);
-      if (r.code) fail(r.out.trim() || `exit ${r.code}`);
-      else if (!dir) preview({ name, dir: false, size: 0, mtime: "" }); // straight into the editor
-    };
-  });
-  q("[data-fextract]").onclick = async () => {
-    const path = q("[data-fname]").textContent!;
-    stat("Extracting…");
-    const r = await run(extractScript(path)).catch((e) => ({ out: String(e), code: 1 }));
-    if (r.code) stat(`Extract failed: ${r.out.trim() || `exit ${r.code}`}`, "text-red-400");
-    else stat(`✓ Extracted to ${r.out.trim().split("/").pop()}`, "text-emerald-400");
-    go(cur);
-  };
-  // ponytail: whole file read into memory and sent as base64; stream in chunks if multi-GB uploads matter
-  q("[data-fup]").onclick = async () => {
-    const inp = Object.assign(document.createElement("input"), { type: "file", multiple: true });
-    const files = await new Promise<File[]>((res) => {
-      inp.onchange = () => res([...(inp.files ?? [])]);
-      inp.oncancel = () => res([]);
-      inp.click();
-    });
-    const dir = cur;
-    const taken = files.filter((f) => last.some((e) => e.name === f.name));
-    if (taken.length && !(await confirmBox("Replace files?", `Already in ${dir}: ${taken.map((f) => f.name).join(", ")}`, "Replace"))) return;
-    for (const [i, f] of files.entries()) {
-      list.insertAdjacentHTML("afterbegin", `<p data-fupmsg class="px-3 py-2 text-xs text-zinc-400">Uploading ${i + 1}/${files.length}: ${esc(f.name)} (${fmtSize(f.size)})…</p>`);
-      const b64 = await new Promise<string>((res, rej) => {
-        const fr = new FileReader();
-        fr.onload = () => res(String(fr.result).replace(/^[^,]*,/, ""));
-        fr.onerror = () => rej(fr.error);
-        fr.readAsDataURL(f);
-      });
-      const r = await invoke<ExecOut>("remote_exec", { sid, command: uploadScript(joinPath(dir, f.name)), stdin: b64 }).catch((e) => ({ out: String(e), code: 1 }));
-      list.querySelector("[data-fupmsg]")?.remove();
-      if (r.code) {
-        await go(cur);
-        return void fail(`Upload of ${f.name} failed: ${r.out.trim() || `exit ${r.code}`}`);
-      }
-    }
-    if (files.length) go(cur);
-  };
-  q<HTMLFormElement>("[data-fbar]").onsubmit = (e) => (e.preventDefault(), go(input.value.trim() || "~"));
-  q("[data-fx]").onclick = async () => {
-    if (!(await canLeave())) return;
-    file = null;
-    onEdit();
-    show("body");
-    showPrev(false);
-  };
-
-  return () => {
-    if (!opened) {
-      opened = true;
-      go("~");
-    }
-  };
-}
-
-// ---------- deploy page (list, YAML editor, apply) ----------
-
-type ExecOut = { out: string; code: number };
-type DeployCtx = { sid: number; connId: number; log: (level: LogLevel, text: string) => void };
-
-const SHELL = SHELL_CMD;
-const remote = (ctx: DeployCtx, command: string, stdin?: string, stream = false, timeoutMs?: number) =>
-  invoke<ExecOut>("remote_exec", { sid: ctx.sid, command, stdin, stream, timeoutMs });
-
-/** Timestamped, coloured log lines appended to `box`. */
-function makeLog(box: HTMLElement) {
-  return (level: LogLevel, text: string) => {
-    const time = new Date().toLocaleTimeString([], { hour12: false });
-    box.insertAdjacentHTML(
-      "beforeend",
-      `<div class="whitespace-pre-wrap"><span class="text-zinc-600">${time}</span>  <span class="${LOG_COLOR[level]}">${esc(text)}</span></div>`,
-    );
-    while (box.childElementCount > 3000) box.firstElementChild!.remove(); // ponytail: cap DOM for long builds
-    box.scrollTop = box.scrollHeight;
-  };
-}
-
-/** Wires the Deploy page of one machine; returns a function to call each time the page is shown. */
-function deployPage(ctx: DeployCtx, root: HTMLElement) {
-  const q = <T extends HTMLElement = HTMLElement>(sel: string) => root.querySelector<T>(sel)!;
-  let current: string | null = null; // selected deployment, null = new
-  let shYaml: string | null = null; // YAML kept aside while showing the generated sh
-  let opened = false;
-  // "easy" = form over the YAML (easy.ts), "yaml" = the code editor. Both edit the same text in `ed`.
-  let mode: "easy" | "yaml" = localStorage.deployMode === "yaml" ? "yaml" : "easy";
-  const ed = createEditor(q("[data-yaml]"), () => shYaml === null && validate());
-  const easy = createEasy(q("[data-easy]"), {
-    change: (yaml) => ed.set(yaml),
-    pick: (kind, start) => pickRemote(ctx.sid, kind, start),
-    envNames: async (file) => (await remote(ctx, scripts.envNames(file))).out.split("\n").filter(Boolean),
-    // same shell + env file as a deploy, so pm2 from nvm / a PATH set in the env file is found
-    pm2Apps: async (envFrom) => parsePm2((await remote(ctx, SHELL, scripts.pm2Apps(envFrom))).out),
-    mounts: async (paths) => parseMounts((await remote(ctx, scripts.mounts(paths))).out),
-    icon,
-  });
-  const flow = createFlow(q("[data-flowbox]"), (text, step) => ctx.log(step ? "step" : "info", `[sim] ${text}`));
-  const flowOn = () => !q("[data-flowbox]").classList.contains("hidden");
-  // The run being watched keeps its step lines, so its Flow can be redrawn (with progress) after
-  // looking at another deployment; lines only light up the Flow while it shows that deployment.
-  type LiveRun = { name: string; steps: [string | undefined, number][]; end?: [boolean, number] };
-  let live: LiveRun | null = null;
-  let flowName: string | null = null; // the deployment the Flow is drawn for
-  const sink = (name: string): FlowSink => {
-    const run: LiveRun = (live = { name, steps: [] });
-    return {
-      step: (t) => { run.steps.push([t, Date.now()]); if (flowName === name) flow.step(t); },
-      end: (ok) => { run.end = [ok, Date.now()]; if (flowName === name) flow.end(ok); },
-    };
-  };
-  /** Shows the form, the code editor or the flow, from the current mode / sh / flow state. */
-  const layout = () => {
-    const sh = shYaml !== null;
-    const fl = flowOn();
-    q("[data-easy]").classList.toggle("hidden", sh || fl || mode !== "easy");
-    q("[data-yaml]").classList.toggle("hidden", fl || (!sh && mode === "easy"));
-    const view = sh ? "sh" : fl ? "flow" : mode;
-    root.querySelectorAll<HTMLElement>("[data-v]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.v === view)));
-  };
-  const showFlow = (on: boolean) => {
-    q("[data-flowbox]").classList.toggle("hidden", !on);
-    layout();
-    if (!on) return;
-    const m = parseManifest(ed.get());
-    flow.render(compile(m, { tag: "<tag>", discard: m.targets.map((t) => t.name), sudoPassword: "********" }), `${m.gitUrl} @ ${m.branch ? `branch ${m.branch}` : m.version}`);
-    flowName = current;
-    if (live?.name === current) {
-      live.steps.forEach(([t, at]) => flow.step(t, at));
-      if (live.end) flow.end(...live.end);
-    }
-  };
-
-  const validate = () => {
-    let msg = "";
-    try {
-      parseManifest(ed.get());
-    } catch (e) {
-      msg = (e as Error).message;
-    }
-    q("[data-err]").textContent = msg;
-    easy.mark(msg);
-    return !msg;
-  };
-  const showYaml = (text = shYaml ?? ed.get()) => {
-    shYaml = null;
-    showFlow(false);
-    ed.set(text, "manifest");
-  };
-  /** Switches mode; the form only opens on YAML it can read. */
-  const setMode = (m: "easy" | "yaml", remember = true) => {
-    if (shYaml !== null) showYaml();
-    if (flowOn()) showFlow(false);
-    if (m === "easy") {
-      const err = easy.load(ed.get());
-      if (err) {
-        q("[data-err]").textContent = `Fix the YAML before the form can open - ${err}`;
-        m = "yaml";
-        remember = false;
-      }
-    }
-    mode = m;
-    if (remember) localStorage.deployMode = m;
-    layout();
-    if (m === "yaml") ed.focus();
-  };
-  const resetDel = () => {
-    q("[data-deltext]").textContent = "Delete this deployment";
-    delete q("[data-del]").dataset.armed;
-  };
-  const closeMore = () => (q<HTMLDetailsElement>("[data-more]").removeAttribute("open"), resetDel());
-  // the ⋯ menu closes on a click elsewhere or Esc, and an armed delete un-arms
-  addEventListener("mousedown", (e) => q("[data-more]").hasAttribute("open") && !q("[data-more]").contains(e.target as Node) && closeMore());
-  addEventListener("keydown", (e) => e.key === "Escape" && q("[data-more]").hasAttribute("open") && closeMore());
-  const setCurrent = (name: string | null) => {
-    current = name;
-    q("[data-title]").textContent = name ? `deployments/${name}.yaml` : "New deployment";
-    q("[data-delwrap]").classList.toggle("hidden", !name);
-    resetDel();
-    root.querySelectorAll<HTMLElement>("[data-row]").forEach((b) => b.classList.toggle("is-current", b.dataset.row === name));
-  };
-
-  async function select(name: string | null) {
-    showYaml(TEMPLATE);
-    setCurrent(name);
-    if (name) {
-      try {
-        ed.set((await remote(ctx, scripts.read(name))).out);
-      } catch (err) {
-        ctx.log("err", `[${name}] cannot read manifest: ${err}`);
-      }
-    }
-    q("[data-err]").textContent = "";
-    setMode(localStorage.deployMode === "yaml" ? "yaml" : "easy", false); // the form falls back to YAML if it can't read the file
-    if (!q("[data-err]").textContent) validate();
-    if (name && running.has(name) && !busy) watch(name);
-    else if (name && busy && live?.name === name && validate()) showFlow(true); // back to the one being watched
-  }
-
-  /** Re-attaches to a deploy still running on the machine (e.g. started before the connection dropped). */
-  async function watch(name: string) {
-    ctx.log("info", `[${name}] still deploying on the machine, following its log…`);
-    const s = sink(name);
-    if (validate()) showFlow(true);
-    setBusy(true);
-    try {
-      await followDeploy(ctx, name, s);
-    } finally {
-      setBusy(false);
-    }
-    refresh();
-  }
-
-  // ----- list look: icon per deployment + display order, kept on this computer per machine -----
-  // ponytail: stale entries of deleted/renamed deployments stay in localStorage (tiny, harmless)
-  type Look = { order: string[]; icons: Record<string, string> }; // icons: Lucide names
-  const lookKey = `deployLook:${ctx.connId}`;
-  const getLook = (): Look => {
-    try { return { order: [], icons: {}, ...JSON.parse(localStorage[lookKey] ?? "{}") }; } catch { return { order: [], icons: {} }; }
-  };
-  const putLook = (l: Look) => (localStorage[lookKey] = JSON.stringify(l));
-  const icoHtml = (k?: string) => (k && lucide(k)) || icon("plus", "h-3.5 w-3.5");
-  const chooseIcon = async (b: HTMLElement) => {
-    const name = b.dataset.ico!, k = await pickIcon();
-    if (k === null) return;
-    const l = getLook();
-    if (k) l.icons[name] = k;
-    else delete l.icons[name];
-    putLook(l);
-    b.innerHTML = icoHtml(k);
-    b.classList.toggle("is-empty", !k);
-  };
-  const saveOrder = () => {
-    const l = getLook();
-    l.order = [...root.querySelectorAll<HTMLElement>("[data-row]")].map((r) => r.dataset.row!);
-    names = l.order;
-    putLook(l);
-  };
-
-  async function refresh() {
-    const list = q("[data-list]");
-    list.innerHTML = `<p class="px-3 py-2 text-xs text-zinc-500">Loading…</p>`;
-    try {
-      // each line: "<name> <tag> ok|failed <date> <time>" or "<name> never"
-      const rows = (await remote(ctx, scripts.list)).out.trim().split("\n").filter(Boolean).map((l) => l.split(" "));
-      const look = getLook();
-      const rank = (n: string) => (look.order.includes(n) ? look.order.indexOf(n) : 1e9); // new ones go last
-      rows.sort((a, b) => rank(a[0]) - rank(b[0]));
-      names = rows.map((r) => r[0]);
-      running = new Set(rows.filter((r) => r[1] === "running").map((r) => r[0]));
-      picked = picked.filter((n) => names.includes(n));
-      list.innerHTML = rows.length
-        ? rows
-            .map(([name, ...st]) => `
-              <div data-row="${esc(name)}" class="dp-row" draggable="true" title="Drag to reorder (or Alt+↑/↓)">
-                <button data-pick="${esc(name)}" class="dp-pick" title="Add to the Apply queue (runs in the order picked)"></button>
-                <button data-ico="${esc(name)}" class="dp-ico${look.icons[name] ? "" : " is-empty"}" title="Choose icon">${icoHtml(look.icons[name])}</button>
-                <button data-dep="${esc(name)}" class="flex min-w-0 flex-1 items-center gap-2.5 py-2 pr-3 text-left">
-                  ${dot(st[1] === "ok" ? "live" : st[1] === "failed" ? "closed" : undefined)}
-                  <span class="min-w-0 flex-1">
-                    <span class="block truncate font-mono text-sm">${esc(name)}</span>
-                    <span data-sub class="block truncate text-[11px] text-zinc-500">${esc(st[0] === "never" ? "never deployed" : st[0] === "running" ? "deploying… (open to watch)" : st.join(" "))}</span>
-                  </span>
-                </button>
-              </div>`)
-            .join("")
-        : `<p class="px-3 py-2 text-xs text-zinc-500">None yet</p>`;
-      list.querySelectorAll<HTMLElement>("[data-dep]").forEach((b) => (b.onclick = () => select(b.dataset.dep!)));
-      list.querySelectorAll<HTMLElement>("[data-pick]").forEach((b) => (b.onclick = () => togglePick(b.dataset.pick!)));
-      list.querySelectorAll<HTMLElement>("[data-ico]").forEach((b) => (b.onclick = () => chooseIcon(b)));
-      // reorder: native drag and drop moves the row live, the order is saved when the drag ends
-      let dragged: HTMLElement | null = null;
-      list.querySelectorAll<HTMLElement>("[data-row]").forEach((row) => {
-        row.ondragstart = (e) => {
-          dragged = row;
-          e.dataTransfer!.effectAllowed = "move";
-          e.dataTransfer!.setData("text/plain", row.dataset.row!);
-          row.classList.add("is-drag");
-        };
-        row.ondragover = (e) => {
-          if (!dragged || dragged === row) return;
-          e.preventDefault();
-          const r = row.getBoundingClientRect();
-          if (e.clientY > r.top + r.height / 2) row.after(dragged);
-          else row.before(dragged);
-        };
-        row.ondrop = (e) => e.preventDefault();
-        row.ondragend = () => {
-          row.classList.remove("is-drag");
-          dragged = null;
-          saveOrder();
-        };
-        row.onkeydown = (e) => {
-          if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
-          e.preventDefault();
-          const sib = e.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling;
-          if (!sib) return;
-          e.key === "ArrowUp" ? sib.before(row) : sib.after(row);
-          (e.target as HTMLElement).focus();
-          saveOrder();
-        };
-      });
-      setCurrent(current);
-      paintQueue();
-    } catch (err) {
-      list.innerHTML = `<p class="px-3 py-2 text-xs text-red-400">${esc(err)}</p>`;
-    }
-  }
-
-  root.querySelectorAll<HTMLElement>("[data-v]").forEach((b) => {
-    const v = b.dataset.v!;
-    b.setAttribute("role", "tab");
-    b.onclick = () => (v === "flow" ? openFlow() : v === "sh" ? openSh() : setMode(v as "easy" | "yaml"));
-  });
-  q("[data-new]").onclick = () => select(null);
-  q("[data-refresh]").onclick = refresh;
-  q("[data-dclear]").onclick = () => (q("[data-dlog]").innerHTML = "");
-  q("[data-dmounts]").onclick = async () => {
-    const r = await remote(ctx, scripts.mountList).catch((e) => ({ code: 1, out: String(e) }));
-    if (r.code) return ctx.log("err", `cannot list mounts: ${r.out.trim()}`);
-    ctx.log("step", "mounts (target  source)");
-    r.out.trim().split("\n").forEach((l) => ctx.log("info", l));
-  };
-  // Full screen log: the panel covers the whole window; Esc or the button puts it back.
-  const dpanel = q("[data-dpanel]"), dfull = q("[data-dfull]");
-  const setFull = (on: boolean) => {
-    const log = q("[data-dlog]"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 8;
-    dpanel.classList.toggle("fixed", on);
-    dpanel.classList.toggle("inset-0", on);
-    dpanel.classList.toggle("z-50", on);
-    dpanel.classList.toggle("h-60", !on);
-    dpanel.classList.toggle("border-t", !on);
-    dfull.innerHTML = on ? `${icon("minimize", "h-3 w-3")} Exit` : `${icon("maximize", "h-3 w-3")} Full`;
-    if (atEnd) log.scrollTop = log.scrollHeight; // stay following the newest lines
-  };
-  setFull(false);
-  dfull.onclick = () => setFull(!dpanel.classList.contains("fixed"));
-  addEventListener("keydown", (e) => e.key === "Escape" && dpanel.isConnected && dpanel.classList.contains("fixed") && setFull(false));
-  // A script file to run by hand in Terminal (gets the interactive shell's PATH, e.g. from ~/.bashrc).
-  q("[data-savesh]").onclick = async () => {
-    closeMore();
-    if (shYaml !== null) showYaml();
-    if (!validate()) return;
-    const m = parseManifest(ed.get());
-    const r = await remote(ctx, scripts.saveSh(m.name, compile(m, { tag: "", discard: [], standalone: true }))).catch((e) => ({ out: String(e), code: 1 }));
-    if (r.code) return ctx.log("err", `[${m.name}] cannot save sh: ${r.out.trim()}`);
-    const path = `~/EndFroZen/SunCurved/scripts/${m.name}.sh`;
-    ctx.log("ok", `[${m.name}] saved ${path} (chmod 700, no password inside)`);
-    ctx.log("info", `run it in Terminal:  ${path}${!m.branch && m.version === "tag" ? " <tag>   e.g. v1.2.0" : ""}`);
-  };
-  // Preview what will actually run on the machine.
-  q("[data-manual]").onclick = openManual;
-  const openFlow = () => {
-    if (flowOn()) return;
-    if (shYaml !== null) showYaml();
-    if (validate()) showFlow(true);
-  };
-  const openSh = () => {
-    if (shYaml !== null) return;
-    if (!validate()) return;
-    showFlow(false);
-    shYaml = ed.get();
-    ed.set(compile(parseManifest(shYaml), { tag: "<chosen at deploy>", discard: [], sudoPassword: "********" }), "sh", true);
-    layout();
-  };
-  // ----- Apply: the open one, or the picked ones as a queue. One at a time per machine. -----
-  let busy = false;
-  let names: string[] = []; // deployments in the list
-  let running = new Set<string>(); // deployments whose run is still going on the machine
-  let picked: string[] = []; // queue order = the order they were picked
-  const qstate = new Map<string, "wait" | "run" | "ok" | "fail" | "skip">();
-  const QTEXT = { wait: "waiting", run: "deploying…", ok: "ok (this queue)", fail: "failed (this queue)", skip: "not run" };
-  const setBusy = (on: boolean) => {
-    busy = on;
-    q<HTMLButtonElement>("[data-apply]").disabled = on;
-    paintQueue();
-  };
-  function togglePick(name: string) {
-    if (busy) return;
-    picked = picked.includes(name) ? picked.filter((n) => n !== name) : [...picked, name];
-    qstate.clear();
-    paintQueue();
-  }
-  function paintQueue() {
-    root.querySelectorAll<HTMLElement>("[data-row]").forEach((row) => {
-      const name = row.dataset.row!;
-      const k = picked.indexOf(name);
-      const b = row.querySelector<HTMLElement>("[data-pick]")!;
-      b.textContent = k >= 0 ? String(k + 1) : "";
-      b.setAttribute("aria-pressed", String(k >= 0));
-      b.toggleAttribute("disabled", busy);
-      row.classList.toggle("is-picked", k >= 0);
-      const st = qstate.get(name);
-      row.dataset.q = st ?? "";
-      const sub = row.querySelector<HTMLElement>("[data-sub]")!;
-      sub.dataset.orig ??= sub.textContent!;
-      sub.textContent = st ? QTEXT[st] : sub.dataset.orig;
-    });
-    q("[data-list]").classList.toggle("has-picks", picked.length > 0);
-    q("[data-qbar]").classList.toggle("hidden", !picked.length);
-    q("[data-qcount]").textContent = `${picked.length} selected`;
-    q("[data-qlabel]").textContent = busy ? "Running queue…" : `Apply ${picked.length} in order`;
-    q<HTMLButtonElement>("[data-qapply]").disabled = busy || !picked.length;
-    q<HTMLSelectElement>("[data-qfail]").disabled = busy;
-  }
-  const qfail = q<HTMLSelectElement>("[data-qfail]");
-  qfail.value = localStorage.deployQueueFail === "skip" ? "skip" : "stop";
-  qfail.onchange = () => (localStorage.deployQueueFail = qfail.value);
-  q("[data-qclear]").onclick = () => {
-    if (busy) return;
-    picked = [];
-    qstate.clear();
-    paintQueue();
-  };
-  q("[data-qall]").onclick = () => {
-    if (busy) return;
-    picked = [...picked, ...names.filter((n) => !picked.includes(n))];
-    qstate.clear();
-    paintQueue();
-  };
-
-  /** Save without deploying; only metadata.name has to be valid, the rest may be unfinished. */
-  const saveDraft = async () => {
-    if (busy) return;
-    if (shYaml !== null) showYaml();
-    const text = ed.get(), name = draftName(text);
-    if (!name) return ctx.log("err", "cannot save: YAML must parse and metadata.name must be set (lowercase letters, digits, '-')");
-    const r = await remote(ctx, scripts.save(name, text)).catch((e) => ({ out: String(e), code: 1 }));
-    if (r.code) return ctx.log("err", `[${name}] cannot save manifest: ${r.out.trim()}`);
-    const done = validate();
-    ctx.log(done ? "ok" : "warn", `[${name}] saved${done ? "" : " (unfinished, fix before Apply)"}`);
-    setCurrent(name);
-    refresh();
-  };
-  q("[data-dsave]").onclick = saveDraft;
-  root.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") (e.preventDefault(), saveDraft());
-  });
-
-  q("[data-apply]").onclick = async () => {
-    if (busy) return;
-    if (shYaml !== null) showYaml();
-    if (!validate()) return;
-    const name = parseManifest(ed.get()).name;
-    setCurrent(name);
-    const s = sink(name);
-    showFlow(true); // watch the steps light up while it runs
-    setBusy(true);
-    try {
-      const p = await prepareDeploy(ctx, ed.get(), true);
-      if (p) await runDeploy(ctx, p, s);
-    } finally {
-      setBusy(false);
-    }
-    setCurrent(parseManifest(ed.get()).name);
-    refresh();
-  };
-
-  /** Asks about every picked deployment first (tag, local changes), then runs them one after another. */
-  q("[data-qapply]").onclick = async () => {
-    if (busy || !picked.length) return;
-    const queue = [...picked];
-    const stopOnFail = qfail.value === "stop";
-    qstate.clear();
-    queue.forEach((n) => qstate.set(n, "wait"));
-    setBusy(true);
-    ctx.log("info", `queue: ${queue.join(" → ")}  (on failure: ${stopOnFail ? "stop" : "skip to next"})`);
-    const ready: Prepared[] = [];
-    let ok = 0, failed = 0, lost = false;
-    try {
-      for (const [k, name] of queue.entries()) {
-        // the open one: what's in the editor (saved first, like Apply); the others: as saved on the machine
-        const open = name === current && shYaml === null;
-        const text = open ? ed.get() : (await remote(ctx, scripts.read(name))).out;
-        const p = await prepareDeploy(ctx, text, open, `${k + 1}/${queue.length}`);
-        if (p) ready.push(p);
-        else qstate.set(name, "skip");
-        paintQueue();
-      }
-      // The whole queue starts on the machine now, each one waiting for the one before, so it carries on
-      // if this connection drops. Then we just watch them in order.
-      const launched: string[] = [];
-      for (const p of ready) {
-        if (await launchDeploy(ctx, p, launched[launched.length - 1], stopOnFail)) launched.push(p.m.name);
-        else {
-          qstate.set(p.m.name, "fail");
-          failed++;
-          if (stopOnFail) break;
-        }
-      }
-      for (const name of launched) {
-        qstate.set(name, "run");
-        paintQueue();
-        const s = sink(name);
-        if (name === current) showFlow(true);
-        const code = await followDeploy(ctx, name, s);
-        if (code === null) { lost = true; break; } // connection lost: the rest keeps going on the machine
-        qstate.set(name, code === 0 ? "ok" : code === QUEUE_SKIPPED ? "skip" : "fail");
-        if (code === 0) ok++;
-        else if (code !== QUEUE_SKIPPED) failed++;
-        paintQueue();
-      }
-    } catch (e) {
-      ctx.log("err", `queue: ${e}`);
-    } finally {
-      const notRun = queue.length - ok - failed;
-      if (lost) ctx.log("warn", "queue: still running on the machine; reconnect and open a deployment to watch it");
-      else ctx.log(failed ? "err" : "ok", `queue done: ${ok} ok, ${failed} failed${notRun ? `, ${notRun} not run` : ""}`);
-      if (!lost) queue.forEach((n) => qstate.get(n) === "wait" && qstate.set(n, "skip"));
-      setBusy(false);
-      await refresh(); // fresh states from the machine; the queue result stays on the rows until the picks change
-    }
-  };
-
-  q("[data-del]").onclick = async () => {
-    const b = q("[data-del]");
-    if (!b.dataset.armed) {
-      b.dataset.armed = "1";
-      q("[data-deltext]").textContent = "Click again to confirm delete";
-      return;
-    }
-    closeMore();
-    if (!current) return;
-    const r = await remote(ctx, scripts.remove(current)).catch((e) => ({ out: String(e), code: 1 }));
-    ctx.log(r.code ? "err" : "ok", `[${current}] ${r.out.trim()}`);
-    await select(null);
-    refresh();
-  };
-
-  return () => {
-    if (!opened) {
-      opened = true;
-      select(null);
-    }
-    refresh();
-  };
-}
-
-// ----- the "are you sure" step: pick a tag, confirm discarding local changes -----
-
-type RunChoice = { tag: string; discard: string[] };
-let runResolve: ((c: RunChoice | null) => void) | null = null;
-
-function askRun(m: Manifest, tags: string[], dirty: Map<string, string[]>, label = ""): Promise<RunChoice | null> {
-  $("#run-title").textContent = `${label ? `[${label}] ` : ""}Deploy ${m.name}${m.branch ? ` (git pull ${m.branch})` : ""}`;
-  const pickTag = !m.branch && m.version === "tag";
-  $("#run-tag-wrap").classList.toggle("hidden", !pickTag);
-  $<HTMLSelectElement>("#run-tag").innerHTML = (pickTag ? tags : [m.branch ?? m.version])
-    .map((t, i) => `<option value="${esc(t)}">${esc(t)}${i === 0 && pickTag ? "  (latest)" : ""}</option>`)
-    .join("");
-  $("#run-dirty").innerHTML = m.targets
-    .filter((t) => dirty.has(t.name))
-    .map((t) => {
-      const files = `<pre class="mt-2 max-h-32 overflow-auto font-mono text-[11px] text-zinc-400">${esc(dirty.get(t.name)!.join("\n"))}</pre>`;
-      const head = `<p class="font-medium">${esc(t.name)}: working tree has local changes</p>`;
-      if (t.dirty === "ask")
-        return `<div class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-400">${head}${files}
-          <label class="mt-2 flex items-center gap-2 text-zinc-200"><input type="checkbox" data-discard="${esc(t.name)}" class="accent-amber-500" />
-          Discard these changes (git reset --hard + git clean -fd)</label></div>`;
-      const note = t.dirty === "discard" ? "will be discarded (dirty: discard)" : "deploy will stop here (dirty: fail)";
-      return `<div class="rounded-lg border border-zinc-800 p-3 text-sm text-zinc-400">${head}${files}<p class="mt-2 text-xs">${note}</p></div>`;
-    })
-    .join("");
-  const boxes = [...document.querySelectorAll<HTMLInputElement>("#run-dirty [data-discard]")];
-  const sync = () => $<HTMLButtonElement>("#run-go").toggleAttribute("disabled", boxes.some((b) => !b.checked));
-  boxes.forEach((b) => (b.onchange = sync));
-  sync();
-  $<HTMLDialogElement>("#run").showModal();
-  return new Promise((res) => (runResolve = res));
-}
-
-function wireRunDialog() {
-  const dlg = $<HTMLDialogElement>("#run");
-  const done = (c: RunChoice | null) => {
-    dlg.close();
-    runResolve?.(c);
-    runResolve = null;
-  };
-  $("#run-cancel").onclick = () => done(null);
-  dlg.addEventListener("cancel", (e) => (e.preventDefault(), done(null)));
-  $<HTMLFormElement>("#run-form").onsubmit = (e) => {
-    e.preventDefault();
-    const discard = [...document.querySelectorAll<HTMLInputElement>("#run-dirty [data-discard]")].map((b) => b.dataset.discard!);
-    done({ tag: $<HTMLSelectElement>("#run-tag").value, discard });
-  };
-}
-
-type FlowSink = { step(title?: string): void; end(ok: boolean): void };
-/** A deployment ready to run: what was answered in the "are you sure" dialog. */
-type Prepared = { m: Manifest; choice: RunChoice };
-
-/** Apply, part 1: save manifest (`save`) -> precheck -> ask. null = cancelled or a problem (already logged).
- *  `label` (e.g. "2/3") shows in the dialog when several deployments are applied in a row. */
-async function prepareDeploy(ctx: DeployCtx, text: string, save: boolean, label = ""): Promise<Prepared | null> {
-  let m: Manifest;
-  try {
-    m = parseManifest(text);
-  } catch (e) {
-    ctx.log("err", `${(e as Error).message}`);
-    return null;
-  }
-  const tag = `[${m.name}]`;
-  try {
-    if (save) {
-      const saved = await remote(ctx, scripts.save(m.name, text));
-      if (saved.code) return (ctx.log("err", `${tag} cannot save manifest: ${saved.out.trim()}`), null);
-      ctx.log("info", `${tag} manifest saved`);
-    }
-    ctx.log("info", `${tag} checking ${m.version === "tag" && !m.branch ? "tags and " : ""}working trees…`);
-    const pre = await remote(ctx, SHELL, scripts.precheck(m));
-    const tags: string[] = [];
-    const dirty = new Map<string, string[]>();
-    let cur: string[] | null = null;
-    for (const line of pre.out.split("\n")) {
-      if (line.startsWith("tag ")) tags.push(line.slice(4).trim());
-      else if (line.startsWith("dirty ")) dirty.set(line.slice(6).trim(), (cur = []));
-      else if (line.startsWith("  ") && cur) cur.push(line.slice(2));
-    }
-    tags.reverse(); // newest first
-    if (m.version === "tag" && !m.branch && !tags.length) return (ctx.log("err", `${tag} no tags found\n${pre.out.trim()}`), null);
-
-    const choice = await askRun(m, tags, dirty, label);
-    if (!choice) return (ctx.log("warn", `${tag} cancelled`), null);
-    return { m, choice };
-  } catch (e) {
-    ctx.log("err", `${tag} ${e}`);
-    return null;
-  }
-}
-
-/** Apply, part 2: start on the machine, then watch it. true = deployed. */
-async function runDeploy(ctx: DeployCtx, p: Prepared, flow?: FlowSink): Promise<boolean> {
-  if (!(await launchDeploy(ctx, p))) return (flow?.end(false), false);
-  return (await followDeploy(ctx, p.m.name, flow)) === 0;
-}
-
-/** Compiles and starts a deploy on the machine, detached from this connection (`after`: queued behind
- *  that deployment's run). true = started. */
-async function launchDeploy(ctx: DeployCtx, { m, choice }: Prepared, after?: string, stopOnFail = true): Promise<boolean> {
-  const tag = `[${m.name}]`;
-  try {
-    let sudoPassword: string | undefined;
-    if (m.sudo === "login-password") {
-      sudoPassword = await invoke<string>("get_secret", { id: ctx.connId });
-      if (!sudoPassword) return (ctx.log("err", `${tag} sudo needs the saved login password; set it with the edit button`), false);
-    }
-    const script = compile(m, { ...choice, sudoPassword });
-
-    ctx.log("info", `${tag} ${after ? `queued after ${after}` : "deploying"} ${choice.tag}…`);
-    // runs on the machine on its own: a dropped connection doesn't stop it, and followDeploy can re-attach
-    const r = await remote(ctx, scripts.launch(m.name, after, stopOnFail), script);
-    if (r.code) return (ctx.log("err", `${tag} cannot start: ${r.out.trim()}`), false);
-    return true;
-  } catch (e) {
-    ctx.log("err", `${tag} ${e}`);
-    return false;
-  }
-}
-
-/** Streams a deploy's log on the machine from its first line until it ends (works for one started
- *  earlier, e.g. before the connection dropped). Returns its exit code (0 = deployed,
- *  QUEUE_SKIPPED = not run), or null when the connection was lost while watching. */
-async function followDeploy(ctx: DeployCtx, name: string, flow?: FlowSink): Promise<number | null> {
-  const tag = `[${name}]`;
-  const decoder = new TextDecoder();
-  let partial = "";
-  const emit = (line: string) => {
-    if (line.startsWith("==> ")) flow?.step(line.slice(4));
-    ctx.log(line.startsWith("==> ") ? "step" : line.startsWith("!! ") ? "err" : line.startsWith(LOG_MARK) ? "note" : "info", line);
-  };
-  const un = await listen<number[]>(`exec-data-${ctx.sid}`, (e) => {
-    const text = decoder.decode(new Uint8Array(e.payload), { stream: true }).split(HEARTBEAT).join("");
-    const lines = (partial + text).split(/\r?\n/);
-    partial = lines.pop()!;
-    lines.filter((l) => l.trim()).forEach(emit);
-  });
-  try {
-    // heartbeat every 10s, so 45s of silence = the link is gone
-    const r = await remote(ctx, scripts.follow(name), undefined, true, 45_000);
-    if (partial.trim()) emit(partial);
-    flow?.end(!r.code);
-    const why = r.code === FOLLOW_LOST ? "stopped without finishing (killed or the machine restarted)" : `exit ${r.code}`;
-    if (r.code === QUEUE_SKIPPED) ctx.log("warn", `${tag} not run (the one before it in the queue failed)`);
-    else ctx.log(r.code ? "err" : "ok", r.code ? `${tag} deploy failed (${why})` : `${tag} deployed`);
-    return r.code;
-  } catch (e) {
-    ctx.log("warn", `${tag} lost the connection while watching (${e}). It keeps running on the machine (and so does the rest of its queue): reconnect and open ${name} to watch it again.`);
-    return null;
-  } finally {
-    un();
-  }
-}
-
-// ----- folder / file picker on the machine (used by the easy deploy form) -----
-
-const homes = new Map<number, string>(); // sid -> $HOME, to give paths back as ~/...
-
-function pickRemote(sid: number, kind: "dir" | "file", start: string): Promise<string | null> {
-  const dlg = $<HTMLDialogElement>("#picker");
-  const list = $("#pick-list");
-  const input = $<HTMLInputElement>("#pick-path");
-  const run = (path: string) => invoke<ExecOut>("remote_exec", { sid, command: listScript(path) }).catch((e) => ({ out: String(e), code: 1 }));
-  const tilde = (abs: string) => {
-    const h = homes.get(sid);
-    return h && (abs === h || abs.startsWith(h + "/")) ? "~" + abs.slice(h.length) : abs;
-  };
-  let cur = "/";
-  let gen = 0;
-
-  return new Promise((resolve) => {
-    const done = (v: string | null) => {
-      gen++;
-      dlg.close();
-      resolve(v);
-    };
-    async function go(path: string, fallback = true) {
-      const me = ++gen;
-      list.innerHTML = `<p class="px-3 py-2 text-xs text-zinc-500">Loading…</p>`;
-      const r = await run(path);
-      if (me !== gen) return;
-      if (!r.out.startsWith("/")) {
-        if (fallback) return go("~", false); // start path missing: begin at home
-        list.innerHTML = `<p class="px-3 py-2 font-mono text-xs text-red-400">${esc(r.out.trim() || `exit ${r.code}`)}</p>`;
-        return;
-      }
-      const { path: abs, entries } = parseListing(r.out);
-      cur = abs;
-      input.value = tilde(abs);
-      list.innerHTML = entries.length
-        ? entries
-            .map((e, i) => {
-              const off = kind === "dir" && !e.dir;
-              return `<button data-pi="${i}" ${off ? "disabled" : ""} class="flex w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left text-sm enabled:hover:bg-zinc-800 disabled:opacity-35 ${e.name.startsWith(".") ? "opacity-60" : ""}">
-                ${appArt(e.dir ? "folder" : "file", "h-6 w-6", fileColor(e.name))}<span class="truncate">${esc(e.name)}</span></button>`;
-            })
-            .join("")
-        : `<p class="px-3 py-6 text-center text-xs text-zinc-600">Empty folder</p>`;
-      list.querySelectorAll<HTMLElement>("[data-pi]").forEach((b) => {
-        const e = entries[+b.dataset.pi!];
-        b.onclick = () => (e.dir ? go(joinPath(cur, e.name)) : done(tilde(joinPath(cur, e.name))));
-      });
-    }
-
-    $("#pick-title").textContent = kind === "dir" ? "Choose a folder" : "Choose a file";
-    $("#pick-ok").classList.toggle("hidden", kind !== "dir");
-    $("#pick-ok").onclick = () => done(tilde(cur));
-    $("#pick-cancel").onclick = () => done(null);
-    $("#pick-up").onclick = () => go(parentOf(cur));
-    $<HTMLFormElement>("#pick-bar").onsubmit = (e) => (e.preventDefault(), go(input.value.trim() || "~"));
-    dlg.oncancel = (e) => (e.preventDefault(), done(null));
-    dlg.showModal();
-    const home = homes.has(sid) ? Promise.resolve() : run("~").then((r) => void (r.out.startsWith("/") && homes.set(sid, r.out.split("\n")[0])));
-    home.then(() => go(start || "~"));
-  });
-}
-
-/** Our own yes/no dialog (no native confirm). Resolves true on the OK button. */
-function confirmBox(title: string, text: string, ok: string) {
-  const dlg = $<HTMLDialogElement>("#confirm");
-  document.querySelectorAll("#confirm-input, #confirm [data-inonly]").forEach((el) => el.classList.add("hidden"));
-  $("#confirm-icon").innerHTML = icon("x", "h-[18px] w-[18px]");
-  $("#confirm-title").textContent = title;
-  $("#confirm-text").textContent = text;
-  $("#confirm-text").className = "text-sm text-zinc-400";
-  $("#confirm-ok").textContent = ok;
-  $<HTMLButtonElement>("#confirm-ok").disabled = false;
-  dlg.returnValue = "";
-  dlg.showModal();
-  $("#confirm-ok").focus();
-  return new Promise<boolean>((res) => dlg.addEventListener("close", () => res(dlg.returnValue === "ok"), { once: true }));
-}
-
-/** confirmBox with a text field; resolves to the trimmed value, or "" on cancel. */
-async function inputBox(title: string, where: string, ok: string, kind: "file" | "folder", placeholder: string) {
-  const inp = $<HTMLInputElement>("#confirm-input");
-  const okBtn = $<HTMLButtonElement>("#confirm-ok");
-  const done = confirmBox(title, where, ok);
-  $("#confirm-icon").innerHTML = icon(kind, "h-[18px] w-[18px]");
-  $("#confirm-text").className = "truncate rounded-md bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-500"; // path chip
-  $("#confirm-text").title = where;
-  inp.value = "";
-  inp.placeholder = placeholder;
-  document.querySelectorAll("#confirm-input, #confirm [data-inonly]").forEach((el) => el.classList.remove("hidden"));
-  okBtn.disabled = true;
-  inp.oninput = () => (okBtn.disabled = !inp.value.trim());
-  inp.focus();
-  // Enter would submit via the first button (Cancel), so close as OK ourselves
-  inp.onkeydown = (e) => void (e.key === "Enter" && (e.preventDefault(), inp.value.trim() && $<HTMLDialogElement>("#confirm").close("ok")));
-  return (await done) ? inp.value.trim() : "";
-}
-
 function closeTab(key: number) {
   const i = tabs.findIndex((t) => t.key === key);
   if (i < 0) return;
@@ -6049,13 +4116,13 @@ addEventListener("click", (e) => {
 
 function renderTabs() {
   $("#tabs").innerHTML = tabs.map((t) => `
-    <div data-tab="${t.key}" class="group flex max-w-56 cursor-pointer items-center gap-2 rounded-t-lg border-x border-t px-3 py-2 text-sm ${
+    <div data-tab="${t.key}" role="tab" tabindex="0" aria-selected="${t.key === activeKey}" class="group flex max-w-56 cursor-pointer items-center gap-2 rounded-t-lg border-x border-t px-3 py-2 text-sm ${
       t.key === activeKey ? "border-zinc-800 bg-zinc-950 text-zinc-100" : "border-transparent text-zinc-500 hover:text-zinc-300"
     }">
       ${dot(t.status)}
       <span class="truncate">${esc(t.conn.name)}</span>
-      ${t.status === "closed" ? `<button data-re="${t.key}" title="Reconnect" class="rounded p-1 text-amber-400 hover:bg-zinc-800">${icon("refresh", "h-3.5 w-3.5")}</button>` : ""}
-      <button data-x="${t.key}" title="Close" class="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200">${icon("x", "h-3.5 w-3.5")}</button>
+      ${t.status === "closed" ? `<button data-re="${t.key}" title="Reconnect" aria-label="Reconnect ${esc(t.conn.name)}" class="rounded p-1 text-amber-400 hover:bg-zinc-800">${icon("refresh", "h-3.5 w-3.5")}</button>` : ""}
+      <button data-x="${t.key}" title="Close" aria-label="Close ${esc(t.conn.name)}" class="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200">${icon("x", "h-3.5 w-3.5")}</button>
     </div>`).join("");
 
   tabs.forEach((t) => t.pane.classList.toggle("hidden", t.key !== activeKey));
@@ -6077,17 +4144,20 @@ function renderTabs() {
   }
 
   document.querySelectorAll<HTMLElement>("[data-tab]").forEach((el) =>
-    (el.onclick = () => {
+    ((el.onclick = () => {
       activeKey = +el.dataset.tab!;
       renderTabs();
-    }));
+    }),
+    (el.onkeydown = (e) => void ((e.key === "Enter" || e.key === " ") && e.target === el && (e.preventDefault(), el.click())))));
   document.querySelectorAll<HTMLElement>("[data-x]").forEach((b) =>
     (b.onclick = async (e) => {
       e.stopPropagation();
       const t = tabs.find((t) => t.key === +b.dataset.x!);
       if (!t) return;
       // A dead connection has nothing to lose; only ask when it's still open.
-      if (t.status !== "closed" && !(await confirmBox(`Close ${t.conn.name}?`, "The SSH session and its terminal will be disconnected.", "Disconnect"))) return;
+      const lost = t.unsaved();
+      if (lost.length) { if (!(await confirmBox(`Close ${t.conn.name}?`, `Unsaved changes will be lost: ${lost.join(", ")}`, "Discard & close"))) return; }
+      else if (t.status !== "closed" && !(await confirmBox(`Close ${t.conn.name}?`, "The SSH session and its terminal will be disconnected.", "Disconnect"))) return;
       closeTab(t.key);
     }));
   document.querySelectorAll<HTMLElement>("[data-re]").forEach((b) =>
@@ -6096,9 +4166,13 @@ function renderTabs() {
 
 app();
 
-/** Offline manual: bundled markdown (src/manual.md), rendered on first open. */
-function openManual() {
-  const body = $("#manual-body");
-  if (!body.innerHTML) body.innerHTML = marked.parse(manualMd, { async: false });
-  $<HTMLDialogElement>("#manual").showModal();
-}
+// Quitting asks first when something on screen isn't written anywhere yet.
+getCurrentWindow().onCloseRequested(async (e) => {
+  const lost = [
+    ...tabs.flatMap((t) => t.unsaved().map((w) => `${t.conn.name}: ${w}`)),
+    ...(npSaveFailed ? ["a Notepad note (last save failed)"] : []),
+    ...(document.querySelector('[id$="-pend"]:not(.hidden)') ? ["database cell edits"] : []),
+  ];
+  if (lost.length && !(await confirmBox("Quit Sun Curved?", `Unsaved changes will be lost: ${lost.join(", ")}`, "Discard & quit"))) e.preventDefault();
+});
+

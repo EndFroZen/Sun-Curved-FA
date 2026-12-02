@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.1.0"
+version = "0.1.1"
 description = "Sun Curved"
 authors = ["you"]
 edition = "2024"
@@ -30,6 +30,10 @@ tauri-plugin-dialog = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+# Deps without debug info: much smaller target/ and no LNK1318 PDB errors on a near-full disk
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true

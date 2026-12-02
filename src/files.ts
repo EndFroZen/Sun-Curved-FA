@@ -56,6 +56,10 @@ export const fmtSize = (n: number) =>
  *  link never leaves a half file under the real name. */
 export const uploadScript = (path: string) =>
   `p=${sq(path)}; base64 -d > "$p.part" && mv -f -- "$p.part" "$p" || { rm -f -- "$p.part"; exit 1; }`;
+/** Upload as root (dir not ours, e.g. /): stdin = password line, then base64. Decoded to a user temp
+ *  file first, then sudo copies it into place. */
+export const sudoUploadScript = (path: string) =>
+  `IFS= read -r pw; t=$(mktemp) || exit 1; base64 -d > "$t" || { rm -f -- "$t"; exit 1; }; printf '%s\\n' "$pw" | sudo -S -k -p '' sh -c 'cat -- "$1" > "$2.part" && mv -f -- "$2.part" "$2" || { rm -f -- "$2.part"; exit 1; }' _ "$t" ${sq(path)}; r=$?; rm -f -- "$t"; exit $r`;
 
 const ARCHIVE = /\.(zip|jar|war|ear|apk|whl|nupkg|7z|rar|tar|tgz|tbz2?|txz|tzst|tar\.(gz|bz2|xz|zst|lz|lzma|z)|gz|bz2|xz|zst|lz4)$/i;
 export const isArchive = (name: string) => ARCHIVE.test(name);
@@ -87,3 +91,19 @@ case $lc in
   *) echo "Not an archive: $n" >&2; exit 2;;
 esac
 echo "$t"`;
+
+/** Plain-language error for the UI; keeps the raw text after it so nothing is lost. Unknown errors pass through. */
+const ERR_HINTS: [RegExp, string][] = [
+  [/permission denied/i, "No permission: the SSH user can't access this"],
+  [/no such file or directory/i, "Not found: it may have been moved or deleted"],
+  [/no space left on device/i, "The server's disk is full"],
+  [/is a directory/i, "That's a folder, not a file"],
+  [/not a directory/i, "Part of the path is a file, not a folder"],
+  [/(session|channel).*(closed|not found|gone)|broken pipe|timed? ?out|connection reset/i, "Lost the connection to the server. Reconnect from its tab"],
+  [/^exit (\d+)$/, "The command failed on the server without saying why"],
+];
+export function explainErr(e: unknown): string {
+  const raw = String(e).trim();
+  const hint = ERR_HINTS.find(([re]) => re.test(raw))?.[1];
+  return hint ? `${hint} (${raw})` : raw;
+}

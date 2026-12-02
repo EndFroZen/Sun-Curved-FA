@@ -2,6 +2,7 @@
 // layout written by hand in YAML mode survive edits made here (only the touched values change).
 import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
 import { legacySteps, PM2_DO, stepKind } from "./deploy.ts";
+import { esc } from "./esc.ts";
 
 export type Path = (string | number)[];
 type Doc = Document.Parsed;
@@ -216,7 +217,6 @@ export type EasyOptions = {
   icon(name: IconName, cls?: string): string;
 };
 
-const esc = (s: unknown) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const dirOf = (p: string) => (p.includes("/") ? p.replace(/\/[^/]*$/, "") || "/" : "~");
 const T: Path = ["spec", "targets"];
 let uidSeq = 0;

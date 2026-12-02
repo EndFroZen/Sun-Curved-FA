@@ -1,7 +1,7 @@
 // Calendar note helpers.
 import { Marked } from "marked";
+import { esc } from "./esc.ts";
 
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 // Notes are typed by the user: no raw HTML, and only http(s)/mailto links (the webview can reach invoke()).
 const md = new Marked({ gfm: true, breaks: true, renderer: {
   html: ({ text }) => esc(text),

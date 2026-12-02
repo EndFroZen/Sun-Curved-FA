@@ -3,10 +3,11 @@
 // editor, pictures with their |width|align and their height rounded up to whole rows, code blocks and tables
 // rendered whole. Pages are then filled row by row, so a printed page matches the screen.
 import { safeInline, safeMd } from "./notes";
+import { highlightPre } from "./codehl";
+import { esc } from "./esc.ts";
 
 export const ROW = 24; // px, the paper's line grid
 
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const el = (cls: string, html = "") => Object.assign(document.createElement("div"), { className: cls, innerHTML: html });
 
 /** ![alt|300|left](url) options, same rules as the editor */
@@ -43,7 +44,9 @@ export async function renderLines(src: string, resolve: (u: string) => string | 
       const fence = line.trim().slice(0, 3);
       let j = i + 1;
       while (j < lines.length && !lines[j].trim().startsWith(fence)) j++;
-      out.push(el("mdl-block manual cal-md", safeMd(lines.slice(i, j + 1).join("\n"))));
+      const b = el("mdl-block manual cal-md", safeMd(lines.slice(i, j + 1).join("\n")));
+      highlightPre(b);
+      out.push(b);
       i = j;
       continue;
     }

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fmtSize, joinPath, listScript, parentOf, parseListing } from "./files.ts";
+import { explainErr, fmtSize, joinPath, listScript, parentOf, parseListing } from "./files.ts";
 
 const l = parseListing("/home/me\nf\t12\t2026-11-05 10:00\tb.txt\nd\t4096\t2026-11-05 10:00\tz dir\nf\t0\t2026-11-05 10:00\ta b's.txt\n");
 assert.equal(l.path, "/home/me");
@@ -62,3 +62,9 @@ assert.equal(sh(extractScript(`${up}/in/a.txt.gz`)).trim(), `${up}/in/a.txt-2`);
 sh(uploadScript(`${up}/u.bin`), Buffer.from("bytes\0ok").toString("base64"));
 assert.equal(sh(`cat '${up}/u.bin'`), "bytes\0ok");
 console.log("upload/extract ok");
+
+// explainErr: known errors get a plain-language lead, the raw text stays; unknown ones pass through untouched
+assert.equal(explainErr("cat: /etc/x: Permission denied"), "No permission: the SSH user can't access this (cat: /etc/x: Permission denied)");
+assert.equal(explainErr("exit 1"), "The command failed on the server without saying why (exit 1)");
+assert.match(explainErr(new Error("channel closed")), /^Lost the connection/);
+assert.equal(explainErr("weird thing"), "weird thing");

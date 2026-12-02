@@ -358,12 +358,13 @@ label.easy-bad .ez-chip { color: var(--color-red-400); border-color: #ef4444; }
 .cal-md input[type=checkbox] { accent-color: var(--color-amber-500); cursor: pointer; margin-right: .3rem; vertical-align: -1px; }
 .cal-md li:has(> input:checked) { text-decoration: line-through; opacity: .55; }
 
-/* Notepad page: an A4 sheet on the desk (portrait 210x297mm, landscape 297x210mm); it grows with the text */
+/* Notepad page: a white page as wide as the desk (up to a readable line length); it grows with the text */
 .np-paper {
   display: block;
   box-sizing: border-box;
-  width: 210mm;
-  min-height: 297mm;
+  width: 100%;
+  max-width: 960px;
+  min-height: 100%;
   margin: 0 auto;
   border-radius: 2px;
   padding: 72px 72px 96px;
@@ -371,34 +372,10 @@ label.easy-bad .ez-chip { color: var(--color-red-400); border-color: #ef4444; }
   color: #27272a;
   box-shadow: 0 1px 2px rgb(0 0 0 / .08), 0 10px 30px rgb(0 0 0 / .14);
 }
-.np-paper[data-orient="landscape"] { width: 297mm; min-height: 210mm; }
-/* tiny previews in the New dialog: a real page scaled down */
-.np-mini { zoom: .085; height: 297mm; padding-bottom: 0; flex-shrink: 0; box-shadow: 0 2px 10px rgb(0 0 0 / .35); }
-.np-mini[data-orient="landscape"] { height: 210mm; }
-
-/* paper styles: a line under every 24px text row, starting at the 72px top margin */
-.np-paper[data-paper="lined"] {
-  background-image: linear-gradient(transparent 23px, rgb(161 161 170 / .4) 23px);
-  background-size: 100% 24px;
-  background-position: 0 72px;
-  background-clip: content-box; /* lines only between the side margins */
-}
-.np-paper[data-paper="ruled"] { /* lines edge to edge, blank header, red margin line */
-  background-image:
-    linear-gradient(90deg, transparent 52px, rgb(239 68 68 / .6) 52px, rgb(239 68 68 / .6) 54px, transparent 54px),
-    linear-gradient(#fff, #fff),
-    linear-gradient(transparent 23px, rgb(161 161 170 / .4) 23px);
-  background-size: 100% 100%, 100% 72px, 100% 24px;
-  background-position: 0 0, 0 0, 0 72px;
-  background-repeat: no-repeat, no-repeat, repeat;
-}
-.np-paper[data-paper="dots"] {
-  background-image: radial-gradient(circle, rgb(113 113 122 / .5) 1px, transparent 1.4px);
-  background-size: 24px 24px;
-  background-position: 0 84px;
-  background-clip: content-box;
-}
-
+/* On screen it reads like a Notion page: the whole desk is the page (no card, no shadow), text in a centred column.
+   The .np-paper padding / size above stay for the hover preview and Export PDF sheets (text width 650px = npPageW). */
+#np-desk { background: #fff; border-radius: 1rem; }
+#np-text.np-paper { max-width: 900px; min-height: 100%; padding: 48px 96px 30vh; border-radius: 0; box-shadow: none; }
 /* Notepad's live Markdown editor on the white page: dark ink, rows on the 24px line grid */
 #np-text, .np-ink {
   --color-zinc-100: #18181b; --color-zinc-200: #27272a; --color-zinc-400: #71717a; --color-zinc-500: #a1a1aa;
@@ -461,30 +438,22 @@ label.easy-bad .ez-chip { color: var(--color-red-400); border-color: #ef4444; }
 .np-peek { animation: np-peek-in .14s ease-out; }
 @keyframes np-peek-in { from { opacity: 0; transform: translateY(-4px); } }
 .np-peek-clip { height: 18rem; overflow: hidden; border-radius: 8px; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .06), 0 12px 32px rgb(0 0 0 / .18); }
-.np-peek-page { min-height: 297mm; border-radius: 0; box-shadow: none; color: #27272a; }
+.np-peek-page { width: 210mm; max-width: none; min-height: 297mm; border-radius: 0; box-shadow: none; color: #27272a; }
 /* Notepad tools dropdown: the font in use gets a check */
 .np-fontopt .np-fontchk { visibility: hidden; }
 .np-fontopt.on { color: var(--color-zinc-100); background: var(--color-zinc-800); }
 .np-fontopt.on .np-fontchk { visibility: visible; }
 
-/* A4 pages: 40 text rows on a portrait page, 27 on landscape (rows start at the 72px top margin).
-   The editor marks where each page ends; Export PDF (#np-print) lays the note out on real sheets of that size. */
+/* Export PDF only (#np-print, off screen): the note laid out on A4 sheets, 40 text rows each (from the 72px top margin). */
 #np-text { position: relative; }
-#np-text::before {
-  content: ""; position: absolute; inset: 72px 0 0; pointer-events: none;
-  background: linear-gradient(transparent 959px, rgb(245 158 11 / .6) 0) 0 0 / 100% 960px repeat-y;
-}
-#np-text[data-orient="landscape"]::before { background: linear-gradient(transparent 647px, rgb(245 158 11 / .6) 0) 0 0 / 100% 648px repeat-y; }
 #np-print { position: fixed; top: 0; left: -10000px; }
 .np-sheet {
-  height: 297mm; min-height: 0; padding-bottom: calc(297mm - 72px - 960px); overflow: hidden;
+  width: 210mm; max-width: none; height: 297mm; min-height: 0; padding-bottom: calc(297mm - 72px - 960px); overflow: hidden;
   border-radius: 0; box-shadow: none; font-size: 15px; line-height: 24px;
   break-after: page; -webkit-print-color-adjust: exact; print-color-adjust: exact;
 }
-.np-sheet[data-orient="landscape"] { height: 210mm; padding-bottom: calc(210mm - 72px - 648px); }
 .np-sheet p, .np-sheet ul, .np-sheet ol { margin: 0; }
 .np-sheet img { max-width: 100%; max-height: 900px; }
-.np-sheet[data-orient="landscape"] img { max-height: 600px; }
 @media print {
   html, body { background: #fff !important; }
   body > *:not(#np-print) { display: none !important; }
@@ -510,13 +479,6 @@ label.easy-bad .ez-chip { color: var(--color-red-400); border-color: #ef4444; }
 .mdl-img-left { float: left; margin-right: 16px; }
 .mdl-img-right { float: right; margin-left: 16px; }
 .mdl-block { padding: 4px 0; }
-/* paper picker in the tools dropdown: tiny sheets showing each style */
-.np-paperopt { color: var(--color-zinc-400); }
-.np-paperopt.on { background: rgb(245 158 11 / .15); color: var(--color-amber-400); box-shadow: inset 0 0 0 1.5px var(--color-amber-500); }
-.np-swatch { display: block; width: 22px; height: 30px; border-radius: 2px; background-color: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .15), 0 1px 2px rgb(0 0 0 / .15); }
-.np-swatch[data-paper="lined"] { background-image: linear-gradient(transparent 3px, #a1a1aa 3px); background-size: 100% 4px; background-position: 0 4px; background-repeat: repeat-y; background-clip: content-box; padding: 3px; }
-.np-swatch[data-paper="ruled"] { background-image: linear-gradient(90deg, transparent 4px, #ef4444 4px, #ef4444 5px, transparent 5px), linear-gradient(transparent 3px, #a1a1aa 3px); background-size: 100% 100%, 100% 4px; background-position: 0 0, 0 5px; }
-.np-swatch[data-paper="dots"] { background-image: radial-gradient(circle, #71717a .6px, transparent .9px); background-size: 4px 4px; background-position: 1px 2px; }
 
 /* ``` code block toolbar (mdedit.ts Block.codeBar): language, Format, Copy — shows on hover */
 /* contain: a long code line must not widen the page — the block keeps the page width and its <pre> wraps */
@@ -528,3 +490,19 @@ label.easy-bad .ez-chip { color: var(--color-red-400); border-color: #ef4444; }
 .md-codebar button { display: flex; align-items: center; gap: 4px; }
 .md-codebar button:hover:not(:disabled), .md-codebar select:hover { border-color: var(--color-amber-500); color: var(--color-amber-400); }
 .md-codebar button:disabled { opacity: .4; cursor: not-allowed; }
+.md-inline-copy { display: inline-flex; vertical-align: middle; margin-left: 3px; padding: 2px; border-radius: 4px; color: var(--color-zinc-500); cursor: pointer; }
+.md-inline-copy:hover { color: var(--color-amber-400); background: var(--color-zinc-800); }
+
+/* Syntax colours in ``` code blocks (codehl.ts → .tok-* classes), from the --code-* palette of the current theme.
+   Only token kinds Markdown itself never produces, so headings / links outside code keep their own look. */
+.tok-keyword { color: var(--code-kw); }
+.tok-string, .tok-string2 { color: var(--code-str); }
+.tok-comment { color: var(--code-comment); font-style: italic; }
+.tok-number, .tok-atom, .tok-bool { color: var(--code-num); }
+.tok-variableName.tok-definition, .tok-className, .tok-typeName { color: var(--code-key); }
+.tok-propertyName, .tok-variableName2, .tok-variableName.tok-local { color: var(--code-var); }
+/* Notepad's page is always white: a light palette there (GitHub-style), whatever the app theme */
+#np-text, .np-ink {
+  --code-fg: #1f2328; --code-kw: #cf222e; --code-str: #0a3069; --code-comment: #6e7781;
+  --code-num: #0550ae; --code-key: #8250df; --code-var: #953800;
+}
